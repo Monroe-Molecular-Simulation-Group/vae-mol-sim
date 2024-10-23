@@ -28,6 +28,11 @@ def test_make_param_transform():
     out_vm = pt_vm(np.array([0.0, -1.0, 0.0]))
     np.testing.assert_allclose(out_vm['loc'], np.pi, rtol=1e-06)
     np.testing.assert_allclose(out_vm['concentration'], tf.math.softplus(0.0), rtol=1e-06)
+    # Given Kumaraswamy distribution
+    pt_k = dists.make_param_transform(tfp.distributions.Kumaraswamy)
+    out_k = pt_k(np.array([0.0, 0.0]))
+    np.testing.assert_allclose(out_k['concentration0'], tf.math.softplus(0.0), rtol=1e-06)
+    np.testing.assert_allclose(out_k['concentration1'], tf.math.softplus(0.0), rtol=1e-06)
 
 
 class TestIndependentBlockwise:
@@ -188,6 +193,58 @@ class TestFlowedDistribution:
             if isinstance(bij, tfp.bijectors.BatchNormalization):
                 train_bool.append(bij.training)
         assert np.all(train_bool)
+
+
+class TestBijectedDistribution:
+
+    def test_independent(self):
+        dist = dists.IndependentBlockwise(
+            3,
+            [tfp.distributions.Normal, tfp.distributions.VonMises, tfp.distributions.Kumaraswamy],
+        )
+        input_data = tf.random.normal(np.hstack([1000, dist.params_size()]))
+        # Only test with bijector that scales output
+        scales = np.array([1.0, 1.0, np.pi], dtype='float32')
+        bi = tfp.bijectors.Scale(scales)
+        bi_dist = dists.BijectedDistribution(bi, dist)
+        assert bi_dist.params_size() == input_data.shape[-1]
+        out_dist = bi_dist(input_data)
+        assert isinstance(out_dist, tfp.distributions.Distribution)
+        assert hasattr(out_dist, "bijector")
+        # Check domains for sampling
+        sample = out_dist.sample()
+        assert np.min(sample[:, 0]) < 0.0
+        assert np.max(sample[:, 0]) > 0.0
+        assert np.min(sample[:, 1]) >= tf.cast(-np.pi, tf.float32)
+        assert np.max(sample[:, 1]) <= tf.cast(np.pi, tf.float32)
+        assert np.min(sample[:, 2]) >= 0.0
+        assert np.max(sample[:, 2]) <= tf.cast(np.pi, tf.float32)
+
+    def test_autoregressive(self):
+        cond_data = tf.random.normal(np.hstack([1000, 1]))
+        dist = dists.AutoregressiveBlockwise(
+            3,
+            [tfp.distributions.Normal, tfp.distributions.VonMises, tfp.distributions.Kumaraswamy],
+            conditional=True,
+            conditional_event_shape=cond_data.shape[-1],
+        )
+        input_data = tf.random.normal(np.hstack([1000, dist.params_size()]))
+        # Only test with bijector that scales output
+        scales = np.array([1.0, 1.0, np.pi], dtype='float32')
+        bi = tfp.bijectors.Scale(scales)
+        bi_dist = dists.BijectedDistribution(bi, dist)
+        assert bi_dist.params_size() == input_data.shape[1:]
+        out_dist = bi_dist(input_data, conditional_input=cond_data)
+        assert isinstance(out_dist, tfp.distributions.Distribution)
+        assert hasattr(out_dist, "bijector")
+        # Check domains for sampling
+        sample = out_dist.sample()
+        assert np.min(sample[:, 0]) < 0.0
+        assert np.max(sample[:, 0]) > 0.0
+        assert np.min(sample[:, 1]) >= tf.cast(-np.pi, tf.float32)
+        assert np.max(sample[:, 1]) <= tf.cast(np.pi, tf.float32)
+        assert np.min(sample[:, 2]) >= 0.0
+        assert np.max(sample[:, 2]) <= tf.cast(np.pi, tf.float32)
 
 
 class TestStaticFlowedDistribution:

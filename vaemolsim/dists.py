@@ -60,15 +60,14 @@ def make_param_transform(dist_class=None, transform_fn=tf.identity):
 
             def _fn(x):
                 return {
-                    'loc':
-                    props_dict['loc'].default_constraining_bijector_fn()(tf.math.atan2(x[..., 0], x[..., 1])),
-                    # 'concentration': props_dict['concentration'].default_constraining_bijector_fn()(x[..., 2])
+                    'loc': props_dict['loc'].default_constraining_bijector_fn()(tf.math.atan2(x[..., 0], x[..., 1])),
+                    'concentration': props_dict['concentration'].default_constraining_bijector_fn()(x[..., 2])
                     # Default transform of SoftPlus does not prevent overflows if concentration becomes large
                     # To avoid, apply SoftClip with upper limit being largest quantity in sampling procedure
-                    'concentration':
-                    tfp.bijectors.SoftClip(low=dtype_util.eps(tf.float32),
-                                           high=tf.cast(tf.math.sqrt(dtype_util.max(tf.float32)) / 2.0,
-                                                        tf.float32))(x[..., 2])
+                    # 'concentration':
+                    # tfp.bijectors.SoftClip(low=dtype_util.eps(tf.float32),
+                    #                        high=tf.cast(tf.math.sqrt(dtype_util.max(tf.float32)) / 2.0,
+                    #                                     tf.float32))(x[..., 2])
                 }
 
         else:
@@ -492,7 +491,7 @@ class BijectedDistribution(tf.keras.layers.Layer):
     Whether or not the distribution accepts conditional inputs.
   """
 
-    def __init__(self, bijection, dist, name='flowed_dist', **kwargs):
+    def __init__(self, bijection, dist, name='bijected_dist', **kwargs):
         """
     Creates a BijectedDistribution class instance.
 
@@ -536,7 +535,7 @@ class BijectedDistribution(tf.keras.layers.Layer):
     tfp.distributions.TransformedDistribution instance
     """
         start_dist = self.dist(inputs, **kwargs)
-        return self.bijection(start_dist, training=training)
+        return self.bijection(start_dist)
 
     def params_size(self):
         """
