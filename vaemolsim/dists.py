@@ -60,15 +60,14 @@ def make_param_transform(dist_class=None, transform_fn=tf.identity):
 
             def _fn(x):
                 return {
-                    'loc':
-                    props_dict['loc'].default_constraining_bijector_fn()(tf.math.atan2(x[..., 0], x[..., 1])),
-                    # 'concentration': props_dict['concentration'].default_constraining_bijector_fn()(x[..., 2])
+                    'loc': props_dict['loc'].default_constraining_bijector_fn()(tf.math.atan2(x[..., 0], x[..., 1])),
+                    'concentration': props_dict['concentration'].default_constraining_bijector_fn()(x[..., 2])
                     # Default transform of SoftPlus does not prevent overflows if concentration becomes large
                     # To avoid, apply SoftClip with upper limit being largest quantity in sampling procedure
-                    'concentration':
-                    tfp.bijectors.SoftClip(low=dtype_util.eps(tf.float32),
-                                           high=tf.cast(tf.math.sqrt(dtype_util.max(tf.float32)) / 2.0,
-                                                        tf.float32))(x[..., 2])
+                    # 'concentration':
+                    # tfp.bijectors.SoftClip(low=dtype_util.eps(tf.float32),
+                    #                        high=tf.cast(tf.math.sqrt(dtype_util.max(tf.float32)) / 2.0,
+                    #                                     tf.float32))(x[..., 2])
                 }
 
         else:
@@ -464,6 +463,109 @@ class FlowedDistribution(tf.keras.layers.Layer):
             "latent_dist": self.latent_dist,
         })
         return config
+
+
+class BijectedDistribution(tf.keras.layers.Layer):
+    """
+  A layer that creates a TransformedDistribution based on a provided bijector.
+
+  This is very similar to FlowedDistribution, but is not intended to be used
+  with normalizing flows. The key difference is that this should be viewed as
+  applying fairly simple bijectors to more complex distributions. Basically,
+  it provides the ability to perform domain shifts and scaling like in
+  normalizing flows in this package, but without the normalizing flows. Another
+  way to look at this compared to FlowedDistribution is that, here, conditional
+  inputs are provided to the initial distribution creation class rather than
+  the flow.
+
+  Attributes
+  ----------
+  bijection : layer
+    A layer that takes inputs and produces transformed outputs or
+    that transforms a tfp.distributions object.
+  dist : layer
+    A layer that takes inputs and produces a tfp.distributions object. Just
+    providing a tfp.distriutions object is not suitable because a callable
+    allows for batch normalization layers which provide more flexibility.
+  conditional : layer
+    Whether or not the distribution accepts conditional inputs.
+  """
+
+    def __init__(self, bijection, dist, name='bijected_dist', **kwargs):
+        """
+    Creates a BijectedDistribution class instance.
+
+    Parameters
+    ----------
+    bijection : tf keras layer
+        A layer that, in its call method, takes a distribution as input and outputs a
+        tfp.distributions.TransformedDistribution object by applying a bijector.
+    dist : tfp.layers-like instance
+        A layer representing a distribution to be transformed (i.e., a layer that, given
+        inputs, produces a tfp.distributions object)
+    """
+        super(BijectedDistribution, self).__init__(name=name, **kwargs)
+
+        self.bijection = bijection
+        self.dist = dist
+        try:
+            self.conditional = self.dist.conditional
+        except AttributeError:
+            self.conditional = False
+
+    def call(self, inputs, training=False, **kwargs):
+        """
+    Produces a tfp.distributions.TransformedDistribution object from inputs.
+
+    Applies transformation by creating starting distribution given inputs (from last layer) as well
+    as conditional inputs, then using the bijector, WITHOUT INPUTS to produce the TransformedDistribution.
+    Note that kwargs is accepted and will be passed on to provide conditional_input to the distribution.
+
+    Parameters
+    ----------
+    inputs : tf.Tensor
+        Input to this layer
+    training : bool, default False
+        Whether or not training or making predictions; applicable if have batch normalization layers
+    **kwargs : other keyword arguments
+        Necessary to capture conditional_input if provided and pass to distribution creation
+
+    Returns
+    -------
+    tfp.distributions.TransformedDistribution instance
+    """
+        start_dist = self.dist(inputs, **kwargs)
+        return self.bijection(start_dist)
+
+    def params_size(self):
+        """
+    Returns parameter size for distribution layer feeding into the flow.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    p_size : tuple or int
+        Size of parameters needed for inputs to the distribution to be transformed
+    """
+        if issubclass(type(self.dist), tfp.layers.DistributionLambda):
+            p_size = self.dist.params_size(self.dist._event_shape)
+        else:
+            p_size = self.dist.params_size()
+        return p_size
+
+    def get_config(self):
+        config = super(BijectedDistribution, self).get_config()
+        config.update({
+            "bijection": self.bijection,
+            "dist": self.dist,
+        })
+        return config
+
+
+# Could instead consider just creating a StaticDistribution layer
 
 
 # Could instead consider just creating a StaticDistribution layer
