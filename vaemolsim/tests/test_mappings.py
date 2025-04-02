@@ -123,10 +123,19 @@ class TestParticleEmbedding:
     def test_default_creation(self):
         pe = mappings.ParticleEmbedding(20)
         assert pe.mask_zero
+        assert (not pe.rot_eq)
         out = pe(self.coords, self.c_info)
         assert out.shape == (self.coords.shape[0], pe.embedding_dim)
         assert isinstance(pe.mask, tf.keras.layers.Masking)
         assert len(pe.block_list) == pe.num_blocks
+
+    def test_rot_eq(self):
+        pe = mappings.ParticleEmbedding(20, rot_eq=True)
+        assert pe.rot_eq
+        out = pe(self.coords, self.c_info)
+        assert out.shape == (self.coords.shape[0], pe.embedding_dim + self.coords.shape[-1]**2)
+        assert hasattr(pe, 'vec_final_attn')
+        assert hasattr(pe, 'label_weights')
 
     def test_masking(self):
         ref = tf.random.uniform((4, 1, 3), -5.0, 5.0)

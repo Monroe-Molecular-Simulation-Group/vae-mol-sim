@@ -582,6 +582,7 @@ class ParticleEmbedding(tf.keras.layers.Layer):
       Whether or not a mask will be applied to zeros.
   rot_eq : bool
       Whether or not to include rotation equivariant information in output.
+      If true, will include three vectors (so 9 additional outputs in 3D).
   """
 
     def __init__(self,
@@ -673,7 +674,9 @@ class ParticleEmbedding(tf.keras.layers.Layer):
                 rank=2,
             )
 
-            self.label_weights = tf.keras.layers.Dense(3)  # Want 3 vectors at end
+            # Need weights on original embeddings to convert to new labels to decode into vectors
+            # To form complete basis, want as many vectors as dimensions
+            self.label_weights = tf.keras.layers.Dense(input_shape[-1])
 
     def call(self, coords, particle_info):
         """
