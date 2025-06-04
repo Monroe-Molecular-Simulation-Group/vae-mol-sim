@@ -566,7 +566,7 @@ class ParticleEmbedding(tf.keras.layers.Layer):
   An embedding of CG or FG particles from their Cartesian coordinates to a new space.
 
   Geometric algebra attention (https://github.com/klarh/geometric_algebra_attention) is used to ensure
-  that the embedding is permutation equivariant and rotation invariant.
+  that the embedding is permutation equivariant and rotation invariant (or equivariant if rot_eq=True).
   Note that translation invariance should also be applied by only passing local coordinates (relative to
   some reference site) to this function.
 
@@ -580,6 +580,9 @@ class ParticleEmbedding(tf.keras.layers.Layer):
       Number of geometric attention blocks applied.
   mask_zero : bool
       Whether or not a mask will be applied to zeros.
+  rot_eq : bool
+      Whether or not to include rotation equivariant information in output.
+      If true, will include three vectors (so 9 additional outputs in 3D).
   """
 
     def __init__(self,
@@ -587,6 +590,7 @@ class ParticleEmbedding(tf.keras.layers.Layer):
                  hidden_dim=40,
                  num_blocks=2,
                  mask_zero=True,
+                 rot_eq=False,
                  name='particle_embedding',
                  activation=tf.nn.relu,
                  **kwargs):
@@ -603,6 +607,8 @@ class ParticleEmbedding(tf.keras.layers.Layer):
         Number of attention blocks we will apply.
     mask_zero : bool, default True
         Whether or not to apply a mask layer to mask out zeros.
+    rot_eq : bool, default True
+        Whether or not rotation equivariant information is included in output.
     """
         super(ParticleEmbedding, self).__init__(name=name, **kwargs)
 
@@ -610,6 +616,7 @@ class ParticleEmbedding(tf.keras.layers.Layer):
         self.hidden_dim = hidden_dim
         self.num_blocks = num_blocks
         self.mask_zero = mask_zero
+        self.rot_eq = rot_eq
         self.activation = activation
 
     def build(self, input_shape):
@@ -646,6 +653,31 @@ class ParticleEmbedding(tf.keras.layers.Layer):
             rank=2,
         )
 
+        if self.rot_eq:
+            # Need separate final attention to generate the rotationally equivariant embedding (vectors)
+            self.vec_final_attn = gaa_keras.LabeledVectorAttention(
+                tf.keras.models.Sequential(
+                    [tf.keras.layers.Dense(self.hidden_dim, activation=self.activation),
+                     tf.keras.layers.Dense(1)]),
+                tf.keras.models.Sequential([
+                    tf.keras.layers.Dense(self.hidden_dim),
+                    tf.keras.layers.LayerNormalization(),
+                    tf.keras.layers.Activation(self.activation),
+                    tf.keras.layers.Dense(self.embedding_dim)
+                ]),
+                tf.keras.models.Sequential(
+                    [tf.keras.layers.Dense(self.hidden_dim, activation=self.activation),
+                     tf.keras.layers.Dense(1)]),
+                reduce=True,
+                merge_fun='concat',
+                join_fun='concat',
+                rank=2,
+            )
+
+            # Need weights on original embeddings to convert to new labels to decode into vectors
+            # To form complete basis, want as many vectors as dimensions
+            self.label_weights = tf.keras.layers.Dense(input_shape[-1])
+
     def call(self, coords, particle_info):
         """
     Creates an embedding based on rotation invariant and permutation invariant operations.
@@ -673,9 +705,24 @@ class ParticleEmbedding(tf.keras.layers.Layer):
         for block in self.block_list:
             embedding = block([coords, embedding])
 
-        embedding = self.final_attn([coords, embedding])
+        final_embedding = self.final_attn([coords, embedding])
 
-        return embedding
+        if self.rot_eq:
+            # Generate 3 vectors (rotationally equivariant information)
+            # Need "label" embedding to do this, using previous embedding to generate labels
+            # Obtain rotationally equivariant info by using original coordinates with new labels
+            label_weights = self.label_weights(embedding)
+            labels = tf.linalg.matmul(label_weights, embedding, transpose_a=True)
+            final_embed_vecs = self.vec_final_attn([labels, [coords, embedding]])
+
+            # Concatenate embedding and embedding vectors after flattening
+            final_embed_vecs = tf.reshape(final_embed_vecs, (tf.shape(final_embed_vecs)[0], -1))
+            output_embedding = tf.concat([final_embedding, final_embed_vecs], -1)
+
+        else:
+            output_embedding = final_embedding
+
+        return output_embedding
 
     def get_config(self):
         config = super(AttentionBlock, self).get_config()
@@ -684,6 +731,7 @@ class ParticleEmbedding(tf.keras.layers.Layer):
             "hidden_dim": self.hidden_dim,
             "num_blocks": self.num_blocks,
             "mask_zero": self.mask_zero,
+            "rot_eq": self.rot_eq,
         })
         return config
 
