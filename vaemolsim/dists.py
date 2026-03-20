@@ -17,7 +17,6 @@ import tensorflow as tf
 import tensorflow_probability as tfp
 
 from tensorflow_probability.python.internal import distribution_util as dist_util
-from tensorflow_probability.python.internal import dtype_util
 
 
 # This probably should not be a class...
@@ -25,7 +24,7 @@ from tensorflow_probability.python.internal import dtype_util
 # which is essentially the __init__ method of this class.
 # Making this a class just complicates things since we are really truly just wrapping a function
 # that we create.
-def make_param_transform(dist_class=None, transform_fn=tf.identity):
+def make_param_transform(dist_class=None, transform_fn=tf.identity, domain=None):
     """
   A function to create functions that transform inputs into parameters on a domain appropriate to a distribution.
 
@@ -46,6 +45,10 @@ def make_param_transform(dist_class=None, transform_fn=tf.identity):
       A class within tfp.distributions with the attribute parameter_properties
   transform_fn : callable, default tf.identity
       A callable to define the transformation
+  domain : list-like with 2 elements, default None
+      2-element list-like specifying the lower and upper bounds of a domain for the transformation
+      Will only be used if the distribution class name is TruncatedNormal, which will set the lower
+      and upper bounds of the truncated distribution.
 
   Returns
   -------
@@ -62,12 +65,40 @@ def make_param_transform(dist_class=None, transform_fn=tf.identity):
                 return {
                     'loc': props_dict['loc'].default_constraining_bijector_fn()(tf.math.atan2(x[..., 0], x[..., 1])),
                     'concentration': props_dict['concentration'].default_constraining_bijector_fn()(x[..., 2])
-                    # Default transform of SoftPlus does not prevent overflows if concentration becomes large
-                    # To avoid, apply SoftClip with upper limit being largest quantity in sampling procedure
-                    # 'concentration':
-                    # tfp.bijectors.SoftClip(low=dtype_util.eps(tf.float32),
-                    #                        high=tf.cast(tf.math.sqrt(dtype_util.max(tf.float32)) / 2.0,
-                    #                                     tf.float32))(x[..., 2])
+                }
+
+        # For Normal, seems to improve stability to treat input as concentration rather than a standard deviation
+        # (like for von Mises or Kumaraswamy)
+        # As in, just apply the bijector function (SoftPlus), but then take 1 over that output.
+        # That way, moving to small variances increases linearly (alternative is exponential due to SoftPlus)
+        # Also, SoftPlus for these distributions is capped at 1e-09 for float32 in tfp.
+        # If going to small variance, can't go smaller than that. Unlikely to have variance larger than that, though.
+        # Gives more space for small variances, then, and large get capped sooner, which is less of an issue.
+        elif dist_class.__name__ == 'Normal':
+
+            def _fn(x):
+
+                return {
+                    'loc': props_dict['loc'].default_constraining_bijector_fn()(x[..., 0]),
+                    'scale': 1.0 / props_dict['scale'].default_constraining_bijector_fn()(x[..., 1]),
+                }
+
+        # Work with TruncatdNormal, but only if specify domain
+        elif dist_class.__name__ == 'TruncatedNormal':
+
+            if domain is not None:
+                raise ValueError("Must specify keyword argument domain if using TruncatedNormal.")
+
+            lower = domain[0]
+            upper = domain[1]
+
+            def _fn(x):
+
+                return {
+                    'loc': props_dict['loc'].default_constraining_bijector_fn(x[..., 0]),
+                    'scale': 1.0 / props_dict['scale'].default_constraining_bijector_fn(x[..., 1]),
+                    'low': lower,
+                    'high': upper,
                 }
 
         else:
@@ -168,6 +199,10 @@ class IndependentBlockwise(tf.keras.layers.Layer):
                 # Add extra for von Mises distribution so can ensure location is in periodic domain
                 if d.__name__ == 'VonMises':
                     this_num += 1
+                # Don't include low and high for truncated normal - assume those are specified in fixed manner
+                # (as domain for normalizing flow transformation, etc.)
+                elif d.__name__ == 'TruncatedNormal':
+                    this_num -= 2
                 param_nums.append(this_num)
             self.param_nums = param_nums
         else:
@@ -854,107 +889,107 @@ class IndependentDeterministic(tfp.layers.DistributionLambda):
 # Lots of options, with one shown below, though that requires lots of information about each residue, etc.
 # And the one shown is where you compute global coords for all previously decoded residues rather
 # than stashing them and slicing
-class JointDistribution(tf.keras.layers.Layer):
-    """
-  WORK IN PROGRESS
-
-  A distribution composed of a series of distributions based on a repeatedly applied function that
-  takes the outputs of all previous distributions and uses them to parametrize the next distribution.
-
-  Inputs to layer are CG coordinates
-  In call, must CREATE function to produce each distribution in turn.
-  Then pass that, along with the distribution for the first DOFs, to a JointDistributionSequentialAutoBatched object
-  """
-
-    def __init__(self, res_names, dist_dict, coord_map_dict, atom_props_dict, name='joint_dist', **kwargs):
-        """
-    Inputs:
-        res_names - list of residue/molecule names for each residue/molecule (should correspond to names in dist_dict)
-        dist_dict - a dictionary mapping names of residues/molecules to distribution-making objects
-        coord_map_dict - a dictionary mapping names of residues/molecules to mappings from a CG site origin to
-                         rectangular atomic coords; the callable for the mapping should take as arguments the
-                         local (internal) coordinates and the CG coordinate
-        atom_props_dict - a dictionary mapping residue/molecule names to properties of all atoms that compose them;
-                          this would be for input to something like an SchNet over atom locations and properties
-    Outputs:
-        JointDistribution layer
-    """
-        super(JointDistribution, self).__init__(name=name, **kwargs)
-        self.res_names = res_names
-        self.dist_dict = dist_dict
-        self.coord_map_dict = coord_map_dict
-        self.props_dict = atom_props_dict
-
-    def call(self, inputs, training=False):
-        # Treat each input as coordinates of a CG site
-        # (could be just 3 rectangular coords, or backbone plus centroid, etc.)
-        # Or at least it's much harder with proteins... probably actually just want
-        # CG coords but exclude some backbone atoms somehow
-        # Just need to make sure the atomic coords you decode to are internal (BAT)
-        # coords for JUST sidechain atoms
-        # So for alpha carbon, just add a hydrogen (predict two angles, with mapping handling bond length)
-        # For beta carbon, predict two (or more if alanine) hydrogen positions as angles and/or dihedrals
-        # For others, predict bonds, angles, dihedrals, etc. as needed with alpha carbon
-        # as root atom and ignoring beta carbon coords
-
-        # Each function created to make a distribution will have a different reference CG site
-        # Or think of as needing function to take CG sites and produce (N_batch, N_cg, N_descriptors) tensor
-        # (likely a SchNet type thing - actually, geometric algebra attention)
-        # Each of the entries along axis 1 are the fixed inputs to a function to produce a distribution,
-        # of shape (N_batch, N_descriptors)
-        # That way they are of fixed size and should contain info about the nearest neighbor CG
-        # sites and their properties
-        descriptors = cgschnet(
-            inputs, self.res_names)  # Or pass property list instead of names? Something like LJ params, charges, etc.
-        # Because will have to pass atom properties, can have local CG attention network same as FG
-        # (just different atom types)
-        # Could also make separate, but seems easier to just concatenate all coordinates and properties together
-        # As an extra bonus, concatenation will let CG and FG coordinates attend to each other,
-        # which may improve performance
-
-        # Some way to create random permutation/decoding order?  Probably do when encoding, actually,
-        # then can sort out after decoding.
-        # Do in overall model!
-        # And make sure when do it, permute res_names attribute in this layer (then unpermute at end in model)
-
-        # Create empty list to hold distribution-creating functions
-        dist_list = []
-
-        # Add first distribution for first CG dof to list
-        # Note that distribution creating callables in dist_dict should have mapping to convert descriptors to
-        # shape they need
-        # So maybe should actually be MappingToDistribution objects
-        dist_list.append(self.dist_dict[self.res_names[0]](descriptors[:, 0, :],
-                                                           atom_descriptors=None,
-                                                           training=training))
-
-        # Loop over other CG sites and add functions
-        for i in range(1, len(self.res_names)):
-
-            # Arguments are flexible so will take any number (all previous samples)
-            def _make_dist_fn(*args):
-                # First want to convert all previously decoded coordinates (arguments) to rectangular coordinates
-                # Each item in list should be the residue/molecule local atomic coordinates with its CG site
-                # as the origin
-                # So loop over args to convert
-                # Also need to collect properties of atoms somehow to improve SchNet
-                atom_coords = []
-                atom_props = []
-                for j, a in enumerate(args):
-                    atom_coords.append(self.coord_map_dict[self.res_names[i - (j + 1)]](a, inputs[:, i - (j + 1), :]))
-                    atom_props.append(self.props_dict[self.res_names[i - (j + 1)]])
-                # Concatenate decoded global rectangular coordinates
-                # Do over axis 1 because should be (N_batch, N_CG_decoded, 3)
-                # May also need to concatenate atom_props, too, but figuring that out with SchNet
-                atom_coords = tf.concat(atom_coords, axis=1)
-                # Apply an schnet to the decoded coordinates
-                # (may just be way to collect nearby coordinates and convert to local coords)
-                atom_descriptors = atomschnet(inputs[:, i, :], atom_coords, atom_props)
-                # Return distribution using appropriate distribution-creating function
-                return self.dist_dict[self.res_names[i]](descriptors[:, i, :],
-                                                         atom_descriptors=atom_descriptors,
-                                                         training=training)
-
-            dist_list.append(_make_dist_fn)
-
-        return tfp.distributions.JointDistributionSequentialAutoBatched(dist_list, batch_ndims=1)
+# class JointDistribution(tf.keras.layers.Layer):
+#     """
+#   WORK IN PROGRESS
+#
+#   A distribution composed of a series of distributions based on a repeatedly applied function that
+#   takes the outputs of all previous distributions and uses them to parametrize the next distribution.
+#
+#   Inputs to layer are CG coordinates
+#   In call, must CREATE function to produce each distribution in turn.
+#   Then pass that, along with the distribution for the first DOFs, to a JointDistributionSequentialAutoBatched object
+#   """
+#
+#     def __init__(self, res_names, dist_dict, coord_map_dict, atom_props_dict, name='joint_dist', **kwargs):
+#         """
+#     Inputs:
+#         res_names - list of residue/molecule names for each residue/molecule (should correspond to names in dist_dict)
+#         dist_dict - a dictionary mapping names of residues/molecules to distribution-making objects
+#         coord_map_dict - a dictionary mapping names of residues/molecules to mappings from a CG site origin to
+#                          rectangular atomic coords; the callable for the mapping should take as arguments the
+#                          local (internal) coordinates and the CG coordinate
+#         atom_props_dict - a dictionary mapping residue/molecule names to properties of all atoms that compose them;
+#                           this would be for input to something like an SchNet over atom locations and properties
+#     Outputs:
+#         JointDistribution layer
+#     """
+#         super(JointDistribution, self).__init__(name=name, **kwargs)
+#         self.res_names = res_names
+#         self.dist_dict = dist_dict
+#         self.coord_map_dict = coord_map_dict
+#         self.props_dict = atom_props_dict
+#
+#     def call(self, inputs, training=False):
+#         # Treat each input as coordinates of a CG site
+#         # (could be just 3 rectangular coords, or backbone plus centroid, etc.)
+#         # Or at least it's much harder with proteins... probably actually just want
+#         # CG coords but exclude some backbone atoms somehow
+#         # Just need to make sure the atomic coords you decode to are internal (BAT)
+#         # coords for JUST sidechain atoms
+#         # So for alpha carbon, just add a hydrogen (predict two angles, with mapping handling bond length)
+#         # For beta carbon, predict two (or more if alanine) hydrogen positions as angles and/or dihedrals
+#         # For others, predict bonds, angles, dihedrals, etc. as needed with alpha carbon
+#         # as root atom and ignoring beta carbon coords
+#
+#         # Each function created to make a distribution will have a different reference CG site
+#         # Or think of as needing function to take CG sites and produce (N_batch, N_cg, N_descriptors) tensor
+#         # (likely a SchNet type thing - actually, geometric algebra attention)
+#         # Each of the entries along axis 1 are the fixed inputs to a function to produce a distribution,
+#         # of shape (N_batch, N_descriptors)
+#         # That way they are of fixed size and should contain info about the nearest neighbor CG
+#         # sites and their properties
+#         descriptors = cgschnet(
+#             inputs, self.res_names)  # Or pass property list instead of names? Something like LJ params, charges, etc.
+#         # Because will have to pass atom properties, can have local CG attention network same as FG
+#         # (just different atom types)
+#         # Could also make separate, but seems easier to just concatenate all coordinates and properties together
+#         # As an extra bonus, concatenation will let CG and FG coordinates attend to each other,
+#         # which may improve performance
+#
+#         # Some way to create random permutation/decoding order?  Probably do when encoding, actually,
+#         # then can sort out after decoding.
+#         # Do in overall model!
+#         # And make sure when do it, permute res_names attribute in this layer (then unpermute at end in model)
+#
+#         # Create empty list to hold distribution-creating functions
+#         dist_list = []
+#
+#         # Add first distribution for first CG dof to list
+#         # Note that distribution creating callables in dist_dict should have mapping to convert descriptors to
+#         # shape they need
+#         # So maybe should actually be MappingToDistribution objects
+#         dist_list.append(self.dist_dict[self.res_names[0]](descriptors[:, 0, :],
+#                                                            atom_descriptors=None,
+#                                                            training=training))
+#
+#         # Loop over other CG sites and add functions
+#         for i in range(1, len(self.res_names)):
+#
+#             # Arguments are flexible so will take any number (all previous samples)
+#             def _make_dist_fn(*args):
+#                 # First want to convert all previously decoded coordinates (arguments) to rectangular coordinates
+#                 # Each item in list should be the residue/molecule local atomic coordinates with its CG site
+#                 # as the origin
+#                 # So loop over args to convert
+#                 # Also need to collect properties of atoms somehow to improve SchNet
+#                 atom_coords = []
+#                 atom_props = []
+#                 for j, a in enumerate(args):
+#                     atom_coords.append(self.coord_map_dict[self.res_names[i - (j + 1)]](a, inputs[:, i - (j + 1), :]))
+#                     atom_props.append(self.props_dict[self.res_names[i - (j + 1)]])
+#                 # Concatenate decoded global rectangular coordinates
+#                 # Do over axis 1 because should be (N_batch, N_CG_decoded, 3)
+#                 # May also need to concatenate atom_props, too, but figuring that out with SchNet
+#                 atom_coords = tf.concat(atom_coords, axis=1)
+#                 # Apply an schnet to the decoded coordinates
+#                 # (may just be way to collect nearby coordinates and convert to local coords)
+#                 atom_descriptors = atomschnet(inputs[:, i, :], atom_coords, atom_props)
+#                 # Return distribution using appropriate distribution-creating function
+#                 return self.dist_dict[self.res_names[i]](descriptors[:, i, :],
+#                                                          atom_descriptors=atom_descriptors,
+#                                                          training=training)
+#
+#             dist_list.append(_make_dist_fn)
+#
+#         return tfp.distributions.JointDistributionSequentialAutoBatched(dist_list, batch_ndims=1)
