@@ -18,8 +18,9 @@ class MCMC(object):
     vae : vaemolsim.models.VAE object
         A trained VAE model for generating new configurations.
     energy_func : callable
-        Given a simulation, or batch of configurations, computes the energy
-        of all of them (or -log(probability))
+        Given a simulation, or batch of configurations, computes the NEGATIVE REDUCED energy
+        of all of them (or log(probability), so maybe log_prob_func more appropriate)
+        This means that for molecular simulations, provide -beta*U for NVT or -beta*(U + pV) for NPT
     """
 
     def __init__(self, vae, energy_func, random_seed=None):
@@ -31,8 +32,9 @@ class MCMC(object):
         vae : vaemolsim.models.VAE object
             A trained VAE model for generating new configurations.
         energy_func : callable
-            Given a simulation, or batch of configurations, computes the energy
-            of all of them (or -log(probability))
+            Given a simulation, or batch of configurations, computes the NEGATIVE REDUCED energy
+            of all of them (or log(probability))
+            This means that for molecular simulations, provide -beta*U for NVT or -beta*(U + pV) for NPT
         random_seed : int (default None)
             Optional random seed for controlling the seed for the random number generator.
             If not specified, just creates a new random number generator.
@@ -76,8 +78,9 @@ class MCMC(object):
             dimension involves the number of degrees of freedom entering the
             energy function or the VAE
         energies : np.ndarray or tf.Tensor (default None)
-            Optionally can provide the energies of the starting configurations.
+            Optionally can provide the NEGATIVE REDUCED energies of the starting configurations.
             Should match first dimension of configs, N_batch.
+            This means that for molecular simulations, provide -beta*U for NVT or -beta*(U + pV) for NPT
 
         Returns
         -------
@@ -87,7 +90,7 @@ class MCMC(object):
             though for a batch of configs, some may be rejected and accepted. Essentially,
             runs as many parallel MCMC chains as input configurations.
         new_energies : np.ndarray
-            Energies of new configurations
+            Negative reduced energies of new configurations
         """
         # Make sure it's an array
         configs = np.array(configs)
@@ -141,8 +144,9 @@ class MCMC(object):
             dimension involves the number of degrees of freedom entering the
             energy function or the VAE.
         energies : np.ndarray or tf.Tensor (default None)
-            Optionally can provide the energies of the starting configurations.
+            Optionally can provide the NEGATIVE REDUCED energies of the starting configurations.
             Should match first dimension of configs, N_batch.
+            This means that for molecular simulations, provide -beta*U for NVT or -beta*(U + pV) for NPT
         n_steps : int (default 1)
             Number of steps to run.
 
@@ -151,7 +155,7 @@ class MCMC(object):
         configs : np.ndarray
             Configurations at the end of the MC chain sampling.
         energies : np.ndarray
-            Energies of final configurations.
+            Negative reduced energies of final configurations.
         """
         for n in range(n_steps):
             configs, energies = self.single_step(configs, energies=energies)
