@@ -95,8 +95,8 @@ def make_param_transform(dist_class=None, transform_fn=tf.identity, domain=None)
             def _fn(x):
 
                 return {
-                    'loc': props_dict['loc'].default_constraining_bijector_fn(x[..., 0]),
-                    'scale': 1.0 / props_dict['scale'].default_constraining_bijector_fn(x[..., 1]),
+                    'loc': props_dict['loc'].default_constraining_bijector_fn()(x[..., 0]),
+                    'scale': 1.0 / props_dict['scale'].default_constraining_bijector_fn()(x[..., 1]),
                     'low': lower,
                     'high': upper,
                 }
