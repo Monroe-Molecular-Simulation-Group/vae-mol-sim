@@ -86,7 +86,7 @@ def make_param_transform(dist_class=None, transform_fn=tf.identity, domain=None)
         # Work with TruncatdNormal, but only if specify domain
         elif dist_class.__name__ == 'TruncatedNormal':
 
-            if domain is not None:
+            if domain is None:
                 raise ValueError("Must specify keyword argument domain if using TruncatedNormal.")
 
             lower = domain[0]

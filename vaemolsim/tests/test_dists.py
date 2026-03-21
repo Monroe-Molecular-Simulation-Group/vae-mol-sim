@@ -22,7 +22,7 @@ def test_make_param_transform():
     out_norm = pt_norm(np.array([0.0, 0.0]))
     assert isinstance(out_norm, dict)
     np.testing.assert_allclose(out_norm['loc'], 0.0, rtol=1e-06)
-    np.testing.assert_allclose(out_norm['scale'], tf.math.softplus(0.0), rtol=1e-06)
+    np.testing.assert_allclose(out_norm['scale'], 1.0 / tf.math.softplus(0.0), rtol=1e-06)
     # Given von Mises distribution
     pt_vm = dists.make_param_transform(tfp.distributions.VonMises)
     out_vm = pt_vm(np.array([0.0, -1.0, 0.0]))
@@ -33,6 +33,11 @@ def test_make_param_transform():
     out_k = pt_k(np.array([0.0, 0.0]))
     np.testing.assert_allclose(out_k['concentration0'], tf.math.softplus(0.0), rtol=1e-06)
     np.testing.assert_allclose(out_k['concentration1'], tf.math.softplus(0.0), rtol=1e-06)
+    # Given TruncatedNormal distribution
+    pt_tn = dists.make_param_transform(tfp.distributions.Normal, domain=[-0.0, 5.0])
+    out_tn = pt_tn(np.array([2.5, 0.0]))
+    np.testing.assert_allclose(out_tn['loc'], 2.5, rtol=1e-06)
+    np.testing.assert_allclose(out_tn['scale'], 1.0 / tf.math.softplus(0.0), rtol=1e-06)
 
 
 class TestIndependentBlockwise:
