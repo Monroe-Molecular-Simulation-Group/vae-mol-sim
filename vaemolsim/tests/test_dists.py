@@ -34,7 +34,7 @@ def test_make_param_transform():
     np.testing.assert_allclose(out_k['concentration0'], tf.math.softplus(0.0), rtol=1e-06)
     np.testing.assert_allclose(out_k['concentration1'], tf.math.softplus(0.0), rtol=1e-06)
     # Given TruncatedNormal distribution
-    pt_tn = dists.make_param_transform(tfp.distributions.Normal, domain=[-0.0, 5.0])
+    pt_tn = dists.make_param_transform(tfp.distributions.TruncatedNormal, domain=[-0.0, 5.0])
     out_tn = pt_tn(np.array([2.5, 0.0]))
     np.testing.assert_allclose(out_tn['loc'], 2.5, rtol=1e-06)
     np.testing.assert_allclose(out_tn['scale'], 1.0 / tf.math.softplus(0.0), rtol=1e-06)
