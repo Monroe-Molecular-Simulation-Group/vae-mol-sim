@@ -340,7 +340,7 @@ class VAEDualELBO(tf.keras.Model):
   The model will thus have two outputs and require two reconstruction losses, one for the standard ELBO
   and one involving the potential energy for the reverse. We will also have two regularizers, with the
   typical being the KL divergence for the forward and the KL divergence for the reverse. It is intended
-  to be used with the loss functions (for reconstruction losses) LogProbLoss and PotentialEnergyLogProbLoss
+  to be used with the loss functions (for reconstruction losses) LogProbLoss and any potential energy
   for the forward and reverse ELBO estimates, respectively.
 
   Attributes
@@ -362,7 +362,7 @@ class VAEDualELBO(tf.keras.Model):
                  decoder,
                  prior,
                  regularizer_forward=losses.KLDivergenceEstimate(),
-                 regularizer_reverse=losses.ReverseKLDivergenceEstimate(),
+                 regularizer_reverse=losses.ReverseELBORegularizer(),
                  name='vae_dual',
                  **kwargs):
         """
@@ -383,10 +383,10 @@ class VAEDualELBO(tf.keras.Model):
         Whatever callable is used, it should follow the definitions for the call signature described when
         subclassing losses.InfoRegularizer (subclassing this is recommended). Note that this regulaerizer
         only applies to forward direction of ELBO.
-    regularizer_reverse : layer, default losses.ReverseKLDivergenceEstimate
+    regularizer_reverse : layer, default losses.ReverseELBORegularizer
         Applies to reverse direction of ELBO.
     """
-        super(VAE, self).__init__(name=name, **kwargs)
+        super(VAEDualELBO, self).__init__(name=name, **kwargs)
 
         self.encoder = encoder
         self.decoder = decoder
@@ -395,7 +395,7 @@ class VAEDualELBO(tf.keras.Model):
         self.regularizer_reverse = regularizer_reverse
 
     def call(self, inputs, training=False):
-        prior_dist = self.prior(None, training=training)
+        prior_dist = self.prior(inputs, training=training)
 
         # Forward pass (x to z to x)
         encode_dist_forward = self.encoder(inputs, training=training)
@@ -412,12 +412,13 @@ class VAEDualELBO(tf.keras.Model):
         decode_dist_reverse = self.decoder(prior_sample, training=training)
         decode_sample = decode_dist_reverse.sample()
         encode_dist_reverse = self.encoder(decode_sample, training=training)
-        reg_loss_reverse = self.regularizer_reverse(encode_dist_reverse, prior_dist, prior_sample)
+        reg_loss_reverse = self.regularizer_reverse(prior_dist, decode_dist_reverse, encode_dist_reverse, prior_sample,
+                                                    decode_sample)
         self.add_loss(reg_loss_reverse)
         self.add_metric(reg_loss_reverse / self.regularizer_reverse.weight, name='kl_div_reverse', aggregation='mean')
         self.add_metric(reg_loss_reverse, name='regularizer_loss_reverse', aggregation='mean')
 
-        return [decode_dist_forward, decode_dist_reverse]
+        return [decode_dist_forward, decode_sample]
 
     def get_config(self):
         config = super(VAE, self).get_config()
@@ -425,7 +426,8 @@ class VAEDualELBO(tf.keras.Model):
             "encoder": self.encoder,
             "decoder": self.decoder,
             "prior": self.prior,
-            "regularizer": self.regularizer,
+            "regularizer_forward": self.regularizer_forward,
+            "regularizer_reverse": self.regularizer_reverse,
         })
         return config
 

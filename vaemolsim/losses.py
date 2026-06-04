@@ -20,7 +20,9 @@ model-level code for a VAE, but change the regularizer in order to remove
 regularization, or change how it is applied.
 """
 
+import numpy as np
 import tensorflow as tf
+import tensorflow_probability as tfp
 
 
 class LogProbLoss(tf.keras.losses.Loss):
@@ -62,10 +64,6 @@ class LogProbLoss(tf.keras.losses.Loss):
         return config
 
 
-# Same thing with the reverse ELBO reconstruction contribution
-# Only trick is that if want to do both, will need different model outputs for each loss in list
-# Makes sense, because will be different decoder distributions for log_prob_loss and potential_energy_log_prob_loss
-# ALSO CHECK MATH
 class PotentialEnergyLogProbLoss(tf.keras.losses.Loss):
     """
   A basic loss combining the potential energy of sample configurations and their log-probability under a decoder.
@@ -79,7 +77,7 @@ class PotentialEnergyLogProbLoss(tf.keras.losses.Loss):
       The potential energy function for the ensemble to learn.
   """
 
-    def __init__(self, potential, name='pot_log_prob_loss', **kwargs):
+    def __init__(self, potential, weight=1.0, name='pot_log_prob_loss', **kwargs):
         """
     Creates PotentialEnergyLogProbLoss instance
 
@@ -87,9 +85,12 @@ class PotentialEnergyLogProbLoss(tf.keras.losses.Loss):
     ----------
     potential : callable
         Potential energy function applied to generated configurations
+    weight : float (default 1.0)
+        Multiplicative weight factor for log-probability term
     """
         super(PotentialEnergyLogProbLoss, self).__init__(name=name, **kwargs)
         self.potential = potential
+        self.weight = weight  # tf.convert_to_tensor(weight, dtype=tf.float32)
 
     def call(self, samples, decoder):
         """
@@ -110,7 +111,7 @@ class PotentialEnergyLogProbLoss(tf.keras.losses.Loss):
     """
         if samples is None:
             samples = decoder.sample()
-        return self.potential(samples) - decoder.log_prob(samples)
+        return self.potential(samples) + self.weight * decoder.log_prob(samples)
 
     def get_config(self):
         config = super(PotentialEnergyLogProbLoss, self).get_config()
@@ -165,7 +166,7 @@ class InfoRegularizer(tf.Module):
         Indicates which distribution sampling occurs over (can be 'dist_a' or 'dist_b')
     """
         super(InfoRegularizer, self).__init__(name=name, **kwargs)
-        self.weight = tf.convert_to_tensor(weight, dtype=tf.float32)
+        self.weight = weight  # tf.convert_to_tensor(weight, dtype=tf.float32)
         if sample_dist in ['dist_a', 'dist_b']:
             self.sample_dist = sample_dist
         else:
@@ -328,3 +329,338 @@ class ReverseKLDivergenceEstimate(InfoRegularizer):
         The Monte Carlo approximation to the KL divergence KL(dist_b, dist_a) averaged over the batch
     """
         return tf.reduce_mean(dist_b.log_prob(samples) - dist_a.log_prob(samples))
+
+
+class ReverseELBORegularizer(tf.Module):
+    """
+  Model distribution entropy estimation component of the reverse ELBO loss (excludes potential energy).
+
+  Attributes
+  ----------
+  weight : float (default 1.0)
+    weight to apply to entire regularization term
+  """
+
+    def __init__(self, weight=1.0, name='reverse_elbo_reg', **kwargs):
+        """
+    Creates ReverseELBORegularizer instance
+
+    Parameters
+    ----------
+    weight : float, default 1.0
+        Weight to scale the output of the regularizer function by
+    """
+        super(ReverseELBORegularizer, self).__init__(name=name, **kwargs)
+        self.weight = weight
+
+    def __call__(self, prior_dist, decoder_dist, encoder_dist, prior_samples, decoder_samples):
+        """
+    Parameters
+    ----------
+    prior_dist : tfp.distributions object
+        Represents the prior distribution of a VAE
+    decoder_dist : tfp.distributions object
+        Represents the decoder distribution of a VAE
+        Must be generated conditioned on prior_samples
+    encoder_dist : tfp.distributions object
+        Represents the encoder distribution of a VAE
+        Must be conditioned on decoder_samples
+    prior_samples : tf.Tensor
+        Samples from prior distribution in low-dimensional VAE space
+    decoder_samples : tf.Tensor
+        Samples from decoder distribution in full-dimensional VAE space
+        Must be drawn from decoder_dist supplied
+
+    Returns
+    -------
+    reg_loss : tf.Tensor
+        Regularization term of reverse ELBO (upper bound on estimate of model distribution entropy)
+    """
+        kl_term = prior_dist.log_prob(prior_samples) - encoder_dist.log_prob(prior_samples)
+        decoder_term = decoder_dist.log_prob(decoder_samples)
+        return self.weight * tf.reduce_mean(decoder_term + kl_term)
+
+
+class EnergyCorrelationRegularizer(tf.Module):
+    """
+  For a sample, calculates the potential energy and log-prbability under the model.
+  Then computes the Pearson correlation coefficient between negative potential energies and log-probabilities.
+  Intended to increase ESS of model-generated data.
+
+  Attributes
+  ----------
+  potential : callable
+      The potential energy function for the ensemble to learn.
+  weight : float
+      Weight on this term.
+  """
+
+    def __init__(self, potential, weight=1.0, name='energy_corr_loss', **kwargs):
+        """
+    Creates EnergyCorrelationRegularizer instance
+
+    Parameters
+    ----------
+    potential : callable
+        Potential energy function applied to generated configurations
+    weight : float
+        Weight to apply to this loss term.
+    """
+        super(EnergyCorrelationRegularizer, self).__init__(name=name, **kwargs)
+        self.potential = potential
+        self.weight = weight
+
+    def __call__(self, prior_dist, decoder_dist, encoder_dist, prior_samples, decoder_samples):
+        """
+    Parameters
+    ----------
+    prior_dist : tfp.distributions object
+        Represents the prior distribution of a VAE
+    decoder_dist : tfp.distributions object
+        Represents the decoder distribution of a VAE
+        Must be generated conditioned on prior_samples
+    encoder_dist : tfp.distributions object
+        Represents the encoder distribution of a VAE
+        Must be conditioned on decoder_samples
+    prior_samples : tf.Tensor
+        Samples from prior distribution in low-dimensional VAE space
+    decoder_samples : tf.Tensor
+        Samples from decoder distribution in full-dimensional VAE space
+        Must be drawn from decoder_dist supplied
+
+    Returns
+    -------
+    loss : tf.Tensor
+        Correlation coefficient between energy and model log-probability of generated sample
+        Pearson correlation coefficient between negative potential energies of samples
+        Sum of negative log-probabilities under the true distribution (the potential energies) and model.
+        Each is per configuration, so the per-sample loss, not averaged or summed over batch.
+    """
+        energies = -self.potential(decoder_samples)
+        log_probs = decoder_dist.log_prob(decoder_samples) + prior_dist.log_prob(
+            prior_samples) - encoder_dist.log_prob(prior_samples)
+        cov = tfp.stats.covariance(energies, log_probs, event_axis=None)
+        std_e = tfp.stats.stddev(energies)
+        std_lp = tfp.stats.stddev(log_probs)
+        corr_coeff = cov / (std_e * std_lp)
+        return -self.weight * corr_coeff
+
+    def get_config(self):
+        config = super(EnergyCorrelationRegularizer, self).get_config()
+        config.update({
+            "potential": self.potential,
+            "weight": self.weight,
+        })
+        return config
+
+
+class OpenmmEnergy(object):
+    """
+  Base class for systems where need potential energy from OpenMM.
+
+  Just to be used for inheritance as the __init__ method is not implemented.
+
+  Each __init__ should be unique to a particular molecular system.
+  For any system, a self.sim object defining the OpenMM simulation object
+  must be created as part of initialization. To define units, should
+  also define self.coord_units and self.energy_units.
+
+  The method gen_energy_func creates a callable that calculates a custom
+  gradient for use with Tensorflow. Be careful in __init__ to ONLY use this
+  for energy calculations and nothing else (e.g., do not transform between
+  BAT and cartesian coordinates, etc.)
+  """
+
+    def __init__(self):
+        raise NotImplementedError("Must write __init__ for each unique system.")
+
+    def __call__(self, configs, get_forces=False):
+        """
+    Calculates the energies of configurations, optionally returning the forces.
+
+    Parameters
+    ----------
+    configs : array-like
+        Configurations in the shape (n_frames, n_atoms, 3) corresponding to the
+        defined self.sim OpenMM simulation object.
+    get_forces : boolean (False)
+        Whether or not to return forces
+
+    Returns
+    -------
+    pot_energies : NDArray
+        Array of potential energy values for each frame in kJ/mole
+    forces: NDArray
+        If get_forces is True, array forces on each atom in shape (n_frames, n_atoms, 3)
+    """
+        configs = np.array(configs)
+        pot_energies = np.zeros(configs.shape[0])
+        forces = []  # Don't know shape because may transform configs
+        for i, conf in enumerate(configs):
+            # If configuration not finite, don't bother with gettting energy to avoid OpenMM error
+            # Set to Inf and catch later with clipping
+            if not np.all(np.isfinite(conf)):
+                pot_energies[i] = np.inf
+                # And also set forces to Inf
+                if get_forces:
+                    forces.append(-np.inf * np.ones_like(conf))
+            else:
+                self.sim.context.setPositions(conf * self.coord_units)
+                this_state = self.sim.context.getState(getEnergy=True, getForces=get_forces)
+                pot_quantity = this_state.getPotentialEnergy()
+                pot_energies[i] = pot_quantity.value_in_unit(self.energy_units)
+                if get_forces:
+                    force_quantity = this_state.getForces()
+                    forces.append(force_quantity.value_in_unit(self.energy_units / self.coord_units))
+        # Protect training from NaN numbers (or infinity)
+        pot_energies = np.nan_to_num(
+            pot_energies,
+            nan=np.finfo(np.float32).max,
+            posinf=np.finfo(np.float32).max,
+            neginf=np.finfo(np.float32).min,
+        )
+        if get_forces:
+            forces = np.nan_to_num(
+                np.array(forces),
+                nan=np.finfo(np.float32).max,
+                posinf=np.finfo(np.float32).max,
+                neginf=np.finfo(np.float32).min,
+            )
+            return pot_energies, forces
+        else:
+            return pot_energies
+
+    def gen_energy_function(self):
+        """
+    Generates wrapper around energy computation for use with Tensorflow
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    wrapped_energy_tf : callable
+      Custom Tensorflow gradient wrapper for OpenMM energies
+    """
+
+        @tf.py_function(Tout=tf.float32)
+        @tf.custom_gradient
+        def wrapped_energy_tf(conf):
+            """
+        Tensorflow-compatible computation of energies and gradients.
+
+        Parameters
+        ----------
+        conf : tf.Tensor
+            Configurations to calculate potential energies of, shape (n_batch, n_atoms, 3)
+
+        Returns
+        -------
+        energies : tf.Tensor
+            Energies calculated for each configuration with shape (n_batch)
+        _grad_fn : callable
+            Function defining gradient with respect to energy calculation
+        """
+            energies, forces = self(conf.numpy(), get_forces=True)
+            energies = tf.convert_to_tensor(energies, dtype=tf.float32)
+            forces = tf.convert_to_tensor(forces, dtype=tf.float32)
+
+            def _grad_fn(upstream):
+                # Forces will always be (n_batch, n_atoms, 3)
+                # So upstream has to be able to multiply that shape
+                upstream = tf.reshape(upstream, (-1, 1, 1))
+                grads = upstream * (-forces)
+                return grads
+
+            return energies, _grad_fn
+
+        return wrapped_energy_tf
+
+
+class EnergyLoss(tf.keras.losses.Loss):
+    """
+  A basic loss wrapper any callable computing a potential energy.
+
+  As input, it takes a training sample, which is ignored, and an output sample.
+
+  Attributes
+  ----------
+  energy_func : callable
+    Potential energy function callable (compatible with Tensorflow)
+  min_energy : float (default -1e06)
+    Minimum energy (for clipping)
+  max_energy : float (default 1e06)
+    Maximum energy (for clipping)
+  """
+
+    def __init__(self, energy_func, min_energy=-1e06, max_energy=1e06, name='energy_loss', **kwargs):
+        """
+    Creates a EnergyLoss layer instance
+
+    Parameters
+    ----------
+    energy_func : callable
+        Callable compatible with tensorflow that computes the potential energy
+    min_energy : float (default -1e06)
+        Minimum energy (for clipping)
+    max_energy : float (default 1e06)
+        Maximum energy (for clipping)
+    """
+        super(EnergyLoss, self).__init__(name=name, **kwargs)
+        self.energy_func = energy_func
+        self.min_energy = min_energy
+        self.max_energy = max_energy
+
+    def call(self, input_samples, output_samples):
+        """
+    Computes the log-probability of samples under a provided tfp.distribution object.
+
+    Parameters
+    ----------
+    input_samples : tf.Tensor
+        Training samples of distribution to learn (ignored)
+    output_samples : tf.Tensor
+        Samples generated by model to compute potential energy of
+
+    Returns
+    -------
+    loss : tf.Tensor
+        Potential energy of samples from generative model
+    """
+        energies = self.energy_func(output_samples)
+        clipped = tf.clip_by_value(energies, self.min_energy, self.max_energy)
+        return clipped
+
+    def get_config(self):
+        config = super(EnergyLoss, self).get_config()
+        config.update({
+            "energy_func": self.energy_func,
+        })
+        return config
+
+
+# Custom callback to schedule weights
+class LossWeightScheduler(tf.keras.callbacks.Callback):
+
+    def __init__(self, adjustable_weight, start_val, end_val, start_epoch=0, end_epoch=20):
+        super(LossWeightScheduler, self).__init__()
+        self.adj_weight = adjustable_weight
+        self.start_val = start_val
+        self.end_val = end_val
+        self.start_epoch = start_epoch
+        self.end_epoch = end_epoch
+        self.slope = (end_val - start_val) / (end_epoch - start_epoch)
+
+    def on_epoch_begin(self, epoch, logs=None):
+        # Increase weight on second loss component linearly
+        if epoch <= self.start_epoch:
+            new_weight = self.start_val
+        elif epoch < self.end_epoch:
+            new_weight = self.slope * (epoch - self.start_epoch) + self.start_val
+        else:
+            new_weight = self.end_val
+        # self.adj_weight = new_weight
+        self.adj_weight.assign(new_weight)
+
+        print(f"Epoch {epoch+1}: Updated adjustable loss weight {self.adj_weight.name} to {new_weight}")
