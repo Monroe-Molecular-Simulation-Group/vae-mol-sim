@@ -6,10 +6,14 @@ tf.keras.Model class defined here for convenience of training only
 normalizing flows.
 """
 
+import copy
+import warnings
 import numpy as np
 
 import tensorflow as tf
 import tensorflow_probability as tfp
+
+from .periodic_autoregressive_network import PeriodicAutoregressiveNetwork
 
 
 def make_domain_transform(domain_list, target, from_target=False):
@@ -77,6 +81,8 @@ class SplineBijector(tf.keras.layers.Layer):
       Minimum value for spline to act on data.
   bin_max : int
       Maximum value for spline to act on data.
+  periodic_dofs : list-like
+      Specification of which input dimensions are periodic
   num_bins : int
       Number of spline bins (intervals).
   hidden_dim : int
@@ -104,6 +110,7 @@ class SplineBijector(tf.keras.layers.Layer):
                  data_dim,
                  name='rqs',
                  bin_range=[-10.0, 10.0],
+                 periodic_dofs=None,
                  num_bins=32,
                  hidden_dim=200,
                  kernel_initializer='truncated_normal',
@@ -118,6 +125,8 @@ class SplineBijector(tf.keras.layers.Layer):
         may not be the same size (will not be if using RealNVP with odd event_shape).
     bin_range : list or tuple, default [-10.0, 10.0]
         Must have exactly 2 elements representing the range of data the flow is applied to.
+    periodic_dofs : list-like, default None
+        List or array specifying which INPUT degrees of freedom are periodic
     num_bins : int, default 32
         Number of bins for spline knots.
     hidden_dim : int, default 200
@@ -130,8 +139,22 @@ class SplineBijector(tf.keras.layers.Layer):
         self.num_bins = num_bins
         self.hidden_dim = hidden_dim
         self.kernel_initializer = kernel_initializer
+        self.periodic_dofs = periodic_dofs
 
     def build(self, input_shape):
+
+        if self.periodic_dofs is not None:
+            self.periodic_dofs = np.array(self.periodic_dofs)
+            if self.periodic_dofs.shape[0] != input_shape[-1]:
+                raise ValueError('Specification of periodic degrees of freedom must match input last dim. '
+                                 'input dim: `{!r}`, periodic_dofs shape: `{!r}`'.format(
+                                     input_shape[-1], self.periodic_dofs.shape[0]))
+            self._has_periodic = np.any(self.periodic_dofs)
+        else:
+            self._has_periodic = False
+            self.periodic_dofs = np.array([False] * input_shape[-1])
+        self._periodic_mask = np.column_stack([np.ones_like(self.periodic_dofs), self.periodic_dofs])
+
         # Create an initial neural net layer
         self.d1 = tf.keras.layers.Dense(self.hidden_dim,
                                         name='d1',
@@ -176,6 +199,17 @@ class SplineBijector(tf.keras.layers.Layer):
         in_shape = tf.shape(input_tensor)
         if len(in_shape) <= 1:
             input_tensor = tf.reshape(input_tensor, (1, -1))
+
+        # Deal with periodic DOFs
+        if self._has_periodic:
+            # Compute sines and cosines
+            sin_in = tf.math.sin(input_tensor)
+            cos_in = tf.math.cos(input_tensor)
+            # Insert into input where have periodic degrees of freedom
+            sel_sin = tf.where(self.periodic_dofs, sin_in, input_tensor)
+            sel_cos = tf.where(self.periodic_dofs, cos_in, tf.zeros_like(cos_in))
+            sel_combine = tf.stack([sel_sin, sel_cos], axis=-1)
+            input_tensor = tf.boolean_mask(sel_combine, self._periodic_mask, axis=1)
 
         # Next, if have event_shape = 1 (transforming 1D distribution), will mask nothing with RealNVP
         # As a result, what is passed will have zero last dimension
@@ -233,6 +267,8 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
       Number of spline bijector RealNVP blocks in the chain.
   rqs_params : dict
       Dictionary of keyword arguments for SplineBijector
+  periodic_dofs : list-like
+      Which DOFs are periodic (mapped to sine-cosine pairs before passed to neural nets)
   batch_norm : bool
       Whether or not batch normalization layers are placed between spline bijectors.
   conditional : bool
@@ -246,6 +282,7 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
     def __init__(self,
                  num_blocks=4,
                  rqs_params={},
+                 periodic_dofs=None,
                  batch_norm=False,
                  before_flow_transform=None,
                  after_flow_transform=None,
@@ -260,6 +297,8 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
         Number of RealNVP blocks (data splits, should be at least 2).
       rqs_params : dict, default {}
         Dictionary of keyword arguments for SplineBijector.
+      periodic_dofs : list-like, default None
+        List or array of booleans specifying which DOFs are periodic
       batch_norm : bool, default False
         Whether or not to apply batch normalization between blocks.
       before_flow_transform : tfp.bijectors.Bijector, default None
@@ -277,9 +316,19 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
         # (but avoids an inability to load models trained prior to this)
         self.before_flow_transform = before_flow_transform
         self.after_flow_transform = after_flow_transform
+        self.periodic_dofs = periodic_dofs
 
     def build(self, input_shape):
         self.data_dim = input_shape[-1]
+
+        if self.periodic_dofs is not None:
+            self.periodic_dofs = np.array(self.periodic_dofs)
+            if self.periodic_dofs.shape[0] != self.data_dim:
+                raise ValueError('Specification of periodic degrees of freedom must match data dim. '
+                                 'data_dim: `{!r}`, periodic_dofs shape: `{!r}`'.format(
+                                     self.data_dim, self.periodic_dofs.shape[0]))
+        else:
+            self.periodic_dofs = np.array([False] * self.data_dim)
 
         # Want to create a spline bijector based RealNVP bijector for each block
         # (num_blocks should be at least 2 to be useful, so should add warning at some point)
@@ -289,11 +338,13 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
             block_list.append(self.before_flow_transform)
 
         for i in range(self.num_blocks):
+            this_rqs_params = copy.deepcopy(self.rqs_params)
             # If data is only length one, all masked and no transform
             # Eventually write warning for this, if not error
             if self.data_dim == 1:
                 this_mask = 0
                 num_transform = 1
+                this_rqs_params['periodic_dofs'] = self.periodic_dofs
             # Otherwise, mask first half of data on even blocks
             # And mask second half on odd blocks
             # Means the specified output dimension for SplineBijector should be conjugate to masking
@@ -301,9 +352,11 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
                 if i % 2 == 0:
                     this_mask = self.data_dim // 2
                     num_transform = self.data_dim - self.data_dim // 2
+                    this_rqs_params['periodic_dofs'] = self.periodic_dofs[:this_mask]
                 else:
                     this_mask = -(self.data_dim - self.data_dim // 2)
                     num_transform = self.data_dim // 2
+                    this_rqs_params['periodic_dofs'] = self.periodic_dofs[this_mask:]
 
             if i != 0 and self.batch_norm:
                 block_list.append(tfp.bijectors.BatchNormalization(training=False))
@@ -312,7 +365,7 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
                 tfp.bijectors.RealNVP(
                     num_masked=this_mask,
                     name='block_%i' % i,
-                    bijector_fn=SplineBijector(num_transform, **self.rqs_params),
+                    bijector_fn=SplineBijector(num_transform, **this_rqs_params),
                 ))
 
         if self.after_flow_transform is not None:
@@ -389,6 +442,8 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
       The shape of conditional inputs, if conditional is True.
   input_order : list or str
       List specifying order of processing DOFs or string describing this behavior.
+  periodic_dofs : list-like of bool
+      List or array specifying which DOFs are periodic (length should be data_dim)
   """
 
     def _bin_positions(self, x):
@@ -418,6 +473,7 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
             conditional=False,
             conditional_event_shape=None,
             input_order='left-to-right',  # May want default to be random? Especially with multiple blocks
+            periodic_dofs=None,
             **kwargs):
         """
     Creates a MaskedSplineBijector layer instance
@@ -436,6 +492,8 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
         Shape of conditional inputs; required if conditional is True.
     input_order : str or list
         Can specify order of DOFs or string corresponding to tfp.bijectors.AutoregressiveNetwork inputs.
+    periodic_dofs : list-like, default None
+        Boolean list or array indicating which DOFs are periodic
     """
         super(MaskedSplineBijector, self).__init__(name=name, **kwargs)
         self.bin_min = bin_range[0]
@@ -446,45 +504,54 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
         self.conditional = conditional
         self.conditional_event_shape = conditional_event_shape
         self.input_order = input_order
+        self.periodic_dofs = periodic_dofs
+        if periodic_dofs is not None:
+            if np.any(self.periodic_dofs):
+                if not (self.bin_min == -np.pi and self.bin_max == np.pi):
+                    raise ValueError(f'Bin min and max set to ({self.bin_min}, {self.bin_max}).' +
+                                     'Must be -pi and pi if have any periodic degrees of freedom.')
 
     def build(self, input_shape):
         self.data_dim = input_shape[-1]
         # No initial neural net layer since can add hidden layers if desired
         # Create neural nets for widths, heights, and slopes
-        self.bin_widths = tfp.bijectors.AutoregressiveNetwork(
+        self.bin_widths = PeriodicAutoregressiveNetwork(
             self.num_bins,
             event_shape=self.data_dim,
             conditional=self.conditional,
             conditional_event_shape=self.conditional_event_shape,
             input_order=self.input_order,
+            periodic_dofs=self.periodic_dofs,
             hidden_units=[
                 self.hidden_dim,
             ],
             activation=tf.nn.tanh,  # Only applied to hidden units
             name='w',
             kernel_initializer=self.kernel_initializer)
-        self.bin_heights = tfp.bijectors.AutoregressiveNetwork(self.num_bins,
-                                                               event_shape=self.data_dim,
-                                                               conditional=self.conditional,
-                                                               conditional_event_shape=self.conditional_event_shape,
-                                                               input_order=self.input_order,
-                                                               hidden_units=[
-                                                                   self.hidden_dim,
-                                                               ],
-                                                               activation=tf.nn.tanh,
-                                                               name='h',
-                                                               kernel_initializer=self.kernel_initializer)
-        self.knot_slopes = tfp.bijectors.AutoregressiveNetwork(self.num_bins - 1,
-                                                               event_shape=self.data_dim,
-                                                               conditional=self.conditional,
-                                                               conditional_event_shape=self.conditional_event_shape,
-                                                               input_order=self.input_order,
-                                                               hidden_units=[
-                                                                   self.hidden_dim,
-                                                               ],
-                                                               activation=tf.nn.tanh,
-                                                               name='s',
-                                                               kernel_initializer=self.kernel_initializer)
+        self.bin_heights = PeriodicAutoregressiveNetwork(self.num_bins,
+                                                         event_shape=self.data_dim,
+                                                         conditional=self.conditional,
+                                                         conditional_event_shape=self.conditional_event_shape,
+                                                         input_order=self.input_order,
+                                                         periodic_dofs=self.periodic_dofs,
+                                                         hidden_units=[
+                                                             self.hidden_dim,
+                                                         ],
+                                                         activation=tf.nn.tanh,
+                                                         name='h',
+                                                         kernel_initializer=self.kernel_initializer)
+        self.knot_slopes = PeriodicAutoregressiveNetwork(self.num_bins - 1,
+                                                         event_shape=self.data_dim,
+                                                         conditional=self.conditional,
+                                                         conditional_event_shape=self.conditional_event_shape,
+                                                         input_order=self.input_order,
+                                                         periodic_dofs=self.periodic_dofs,
+                                                         hidden_units=[
+                                                             self.hidden_dim,
+                                                         ],
+                                                         activation=tf.nn.tanh,
+                                                         name='s',
+                                                         kernel_initializer=self.kernel_initializer)
 
     def call(self, input_tensor, conditional_input=None):
         """
@@ -543,6 +610,8 @@ class RQSSplineMAF(tf.keras.layers.Layer):
       Number of spline bijector RealNVP blocks in the chain.
   rqs_params : dict
       Dictionary of keyword arguments for MaskedSplineBijector
+  periodic_dofs : array
+      Boolean array indicating which DOFs are periodic
   batch_norm : bool
       Whether or not batch normalization layers are placed between spline bijectors.
   conditional : bool
@@ -557,6 +626,7 @@ class RQSSplineMAF(tf.keras.layers.Layer):
                  num_blocks=2,
                  order_seed=None,
                  rqs_params={},
+                 periodic_dofs=None,
                  batch_norm=False,
                  before_flow_transform=None,
                  after_flow_transform=None,
@@ -575,6 +645,8 @@ class RQSSplineMAF(tf.keras.layers.Layer):
           if set seed here (allows for saving/loading model/weights)
       rqs_params : dict, default {}
           Dictionary of keyword arguments for MaskedSplineBijector
+      periodic_dofs : list-like, default None
+          List or array of booleans indicating which DOFs are periodic
       batch_norm : bool, default False
           Whether or not to apply batch normalization between blocks
       before_flow_transform : tfp.bijectors.Bijector, default tfp.bijectors.Identity()
@@ -586,6 +658,19 @@ class RQSSplineMAF(tf.keras.layers.Layer):
         self.num_blocks = num_blocks
         self.order_seed = order_seed
         self.rqs_params = rqs_params
+        self.periodic_dofs = periodic_dofs
+        if self.periodic_dofs is not None:
+            if 'periodic_dofs' in self.rqs_params:
+                # Overwrite but print warning first
+                warnings.warn(
+                    f"Overwriting `periodic_dofs` in rqs_params ({rqs_params['periodic_dofs']})" +
+                    f" with specified {periodic_dofs}",
+                    RuntimeWarning,
+                )
+            self.rqs_params['periodic_dofs'] = self.periodic_dofs
+        else:
+            if 'periodic_dofs' in self.rqs_params:
+                self.periodic_dofs = self.rqs_params['periodic_dofs']
         self.batch_norm = batch_norm
         self.conditional = rqs_params.get('conditional', False)
         # Most elegant to set transforms (before/after) to tfp.bijectors.Identity() by default
