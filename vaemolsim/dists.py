@@ -17,6 +17,7 @@ import tensorflow as tf
 import tensorflow_probability as tfp
 
 from tensorflow_probability.python.internal import distribution_util as dist_util
+from .periodic_autoregressive_network import PeriodicAutoregressiveNetwork
 
 
 # This probably should not be a class...
@@ -332,11 +333,11 @@ class AutoregressiveBlockwise(IndependentBlockwise):
         # Create autoregressive network
         # Using maximum number of parameters any distribution will have, which will generally create too many
         # However, will just slice to take what we need
-        self.auto_net = tfp.bijectors.AutoregressiveNetwork(max(self.param_nums),
-                                                            self.num_dofs,
-                                                            conditional=self.conditional,
-                                                            conditional_event_shape=self.conditional_event_shape,
-                                                            **self.auto_net_params)
+        self.auto_net = PeriodicAutoregressiveNetwork(max(self.param_nums),
+                                                      self.num_dofs,
+                                                      conditional=self.conditional,
+                                                      conditional_event_shape=self.conditional_event_shape,
+                                                      **self.auto_net_params)
 
     def call(self, inputs, conditional_input=None):
         """
