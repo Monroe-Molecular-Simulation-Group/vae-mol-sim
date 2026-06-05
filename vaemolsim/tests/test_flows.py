@@ -33,12 +33,8 @@ def test_domain_transform():
 
 class TestSplineBijector:
 
-    # Ignore shape specification for input data here
-    # Typically, will use in RealNVP architecture, so that
-    # input shape will not match output (inputs are the DOFs
-    # that do not get transformed)
     def input_data(self, dims):
-        return tf.random.normal([10, 3])
+        return tf.random.normal(dims)
 
     def sb_class(self, dim, **kwargs):
         return flows.SplineBijector(dim, **kwargs)
@@ -87,14 +83,22 @@ class TestSplineBijector:
         assert not np.all(t_sample == normal_sample)
 
     def test_flow_vonmises_1d(self, vonmises_sample):
-        sb = self.sb_class(1, bin_range=[-np.pi, np.pi])
+        sb = self.sb_class(1, bin_range=[-np.pi, np.pi], periodic_dofs=[
+            True,
+        ])
         bi = sb(self.input_data([10, 1]))
         t_sample = bi.forward(vonmises_sample[:, :1])
         assert t_sample.shape == vonmises_sample[:, :1].shape
         assert not np.all(t_sample == vonmises_sample[:, :1])
 
     def test_flow_vonmises_multid(self, vonmises_sample):
-        sb = self.sb_class(vonmises_sample.shape[-1], bin_range=[-np.pi, np.pi])
+        sb = self.sb_class(
+            vonmises_sample.shape[-1],
+            bin_range=[-np.pi, np.pi],
+            periodic_dofs=[
+                True,
+            ] * vonmises_sample.shape[-1],
+        )
         bi = sb(self.input_data(vonmises_sample.shape))
         t_sample = bi.forward(vonmises_sample)
         assert t_sample.shape == vonmises_sample.shape
@@ -102,12 +106,6 @@ class TestSplineBijector:
 
 
 class TestMaskedSplineBijector(TestSplineBijector):
-
-    # Here, input data needs to be same shape as sample data
-    # All data gets transformed, but order of dependencies
-    # ensured by masking.
-    def input_data(self, dims):
-        return tf.random.normal(dims)
 
     def sb_class(self, dim, **kwargs):
         # For masked version, ignore dim argument...
@@ -161,6 +159,29 @@ class TestMaskedSplineBijector(TestSplineBijector):
         assert t_sample.shape == normal_sample.shape
         assert not np.all(t_sample == normal_sample)
 
+    def test_periodic_inputs(self, vonmises_sample):
+        sb = self.sb_class(
+            vonmises_sample.shape[-1],
+            periodic_dofs=[
+                True,
+            ] * vonmises_sample.shape[-1],
+            bin_range=[-np.pi, np.pi],
+        )
+        _ = sb(vonmises_sample)  # Provide input to build
+        assert sb.data_dim == vonmises_sample.shape[-1]
+        assert sb.bin_widths.weights[0].shape == (sb.data_dim * 2, sb.hidden_dim)
+        assert sb.bin_widths.event_shape == [
+            sb.data_dim,
+        ]
+        assert sb.bin_heights.weights[0].shape == (sb.data_dim * 2, sb.hidden_dim)
+        assert sb.bin_heights.event_shape == [
+            sb.data_dim,
+        ]
+        assert sb.knot_slopes.weights[0].shape == (sb.data_dim * 2, sb.hidden_dim)
+        assert sb.knot_slopes.event_shape == [
+            sb.data_dim,
+        ]
+
 
 class TestRQSSplineRealNVP:
 
@@ -208,7 +229,10 @@ class TestRQSSplineRealNVP:
         assert hasattr(t_dist, "bijector")  # Make sure it has a transform
 
     def test_vonmises_dist_transform(self, vonmises_dist, vonmises_sample):
-        f = self.flow_class(rqs_params={'bin_range': [-np.pi, np.pi]})
+        f = self.flow_class(rqs_params={'bin_range': [-np.pi, np.pi]},
+                            periodic_dofs=[
+                                True,
+                            ] * vonmises_sample.shape[-1])
         t_sample = f(vonmises_sample)
         t_dist = f(vonmises_dist)
         _ = t_dist.log_prob(t_sample)  # Check log-probability calc
@@ -221,6 +245,9 @@ class TestRQSSplineRealNVP:
         # Test just with identity transformations before and after
         f = self.flow_class(
             rqs_params={'bin_range': [-np.pi, np.pi]},
+            periodic_dofs=[
+                True,
+            ] * vonmises_sample.shape[-1],
             before_flow_transform=tfp.bijectors.Identity(),
             after_flow_transform=tfp.bijectors.Identity(),
         )
@@ -233,6 +260,9 @@ class TestRQSSplineRealNVP:
                                               from_target=True)
         f_ba = self.flow_class(
             rqs_params={'bin_range': [-np.pi, np.pi]},
+            periodic_dofs=[
+                False,
+            ] * normal_sample.shape[-1],
             before_flow_transform=b_trans,
             after_flow_transform=a_trans,
         )
