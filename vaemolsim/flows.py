@@ -13,7 +13,7 @@ import numpy as np
 import tensorflow as tf
 import tensorflow_probability as tfp
 
-from .periodic_autoregressive_network import PeriodicAutoregressiveNetwork
+from .periodic_autoregressive_network import PeriodicAutoregressiveNetwork, PeriodicRationalQuadraticSpline
 
 
 def make_domain_transform(domain_list, target, from_target=False):
@@ -76,13 +76,15 @@ class SplineBijector(tf.keras.layers.Layer):
   Attributes
   ----------
   data_dim : int
-      Dimension of the input data, which will also be the dimension of the output.
+      Dimension of the output data.
   bin_min : int
       Minimum value for spline to act on data.
   bin_max : int
       Maximum value for spline to act on data.
-  periodic_dofs : list-like
-      Specification of which input dimensions are periodic
+  input_periodic_dofs : list-like
+      Specification of which input dimensions are periodic in the input.
+  output_periodic_dofs : list-like
+      Specification of which input dimensions are periodic in the output.
   num_bins : int
       Number of spline bins (intervals).
   hidden_dim : int
@@ -103,13 +105,15 @@ class SplineBijector(tf.keras.layers.Layer):
     Defines slopes of splines over each bin.
     Acts as a activation over a dense network's output.
     """
-        x = tf.reshape(x, [tf.shape(x)[0], -1, self.num_bins - 1])
+        x = tf.reshape(x, [tf.shape(x)[0], -1, self.num_bins])
         return tf.math.softplus(x) + 1e-2
 
     def __init__(self,
                  data_dim,
                  name='rqs',
                  bin_range=[-10.0, 10.0],
+                 input_periodic_dofs=None,
+                 output_periodic_dofs=None,
                  periodic_dofs=None,
                  num_bins=32,
                  hidden_dim=200,
@@ -125,8 +129,12 @@ class SplineBijector(tf.keras.layers.Layer):
         may not be the same size (will not be if using RealNVP with odd event_shape).
     bin_range : list or tuple, default [-10.0, 10.0]
         Must have exactly 2 elements representing the range of data the flow is applied to.
-    periodic_dofs : list-like, default None
+    input_periodic_dofs : list-like, default None
         List or array specifying which INPUT degrees of freedom are periodic
+    output_periodic_dofs : list-like, default None
+        List or array specifying which OUTPUT degrees of freedom are periodic
+    periodic_dofs : list-like, default None
+        Periodic degrees of freedom to use for both inputs and outputs if those not specified
     num_bins : int, default 32
         Number of bins for spline knots.
     hidden_dim : int, default 200
@@ -139,21 +147,39 @@ class SplineBijector(tf.keras.layers.Layer):
         self.num_bins = num_bins
         self.hidden_dim = hidden_dim
         self.kernel_initializer = kernel_initializer
-        self.periodic_dofs = periodic_dofs
+
+        if input_periodic_dofs is None:
+            self.input_periodic_dofs = periodic_dofs
+        else:
+            self.input_periodic_dofs = input_periodic_dofs
+
+        if output_periodic_dofs is None:
+            self.output_periodic_dofs = periodic_dofs
+        else:
+            self.output_periodic_dofs = output_periodic_dofs
+
+        if self.output_periodic_dofs is not None:
+            self.output_periodic_dofs = np.array(self.output_periodic_dofs)
+            if self.output_periodic_dofs.shape[0] != data_dim:
+                raise ValueError('Specification of output periodic degrees of freedom must match data dim. '
+                                 'data dim: `{!r}`, output_periodic_dofs shape: `{!r}`'.format(
+                                     data_dim, self.output_periodic_dofs.shape[0]))
+        else:
+            self.output_periodic_dofs = np.array([False] * data_dim)
 
     def build(self, input_shape):
 
-        if self.periodic_dofs is not None:
-            self.periodic_dofs = np.array(self.periodic_dofs)
-            if self.periodic_dofs.shape[0] != input_shape[-1]:
-                raise ValueError('Specification of periodic degrees of freedom must match input last dim. '
-                                 'input dim: `{!r}`, periodic_dofs shape: `{!r}`'.format(
-                                     input_shape[-1], self.periodic_dofs.shape[0]))
-            self._has_periodic = np.any(self.periodic_dofs)
+        if self.input_periodic_dofs is not None:
+            self.input_periodic_dofs = np.array(self.input_periodic_dofs)
+            if self.input_periodic_dofs.shape[0] != input_shape[-1]:
+                raise ValueError('Specification of input periodic degrees of freedom must match input last dim. '
+                                 'input dim: `{!r}`, input_periodic_dofs shape: `{!r}`'.format(
+                                     input_shape[-1], self.input_periodic_dofs.shape[0]))
+            self._has_periodic = np.any(self.input_periodic_dofs)
         else:
             self._has_periodic = False
-            self.periodic_dofs = np.array([False] * input_shape[-1])
-        self._periodic_mask = np.column_stack([np.ones_like(self.periodic_dofs), self.periodic_dofs])
+            self.input_periodic_dofs = np.array([False] * input_shape[-1])
+        self._periodic_mask = np.column_stack([np.ones_like(self.input_periodic_dofs), self.input_periodic_dofs])
 
         # Create an initial neural net layer
         self.d1 = tf.keras.layers.Dense(self.hidden_dim,
@@ -169,14 +195,14 @@ class SplineBijector(tf.keras.layers.Layer):
                                                  activation=None,
                                                  name='h',
                                                  kernel_initializer=self.kernel_initializer)
-        self.knot_slopes = tf.keras.layers.Dense(self.data_dim * (self.num_bins - 1),
+        self.knot_slopes = tf.keras.layers.Dense(self.data_dim * self.num_bins,
                                                  activation=None,
                                                  name='s',
                                                  kernel_initializer=self.kernel_initializer)
 
     def call(self, input_tensor, nunits=None):
         """
-    Takes an input tensor and returns a RationalQuadraticSpline object.
+    Takes an input tensor and returns a PeriodicRationalQuadraticSpline object.
 
     The second input, nunits is necessary for compatibility with tfp.bijectors.RealNVP
 
@@ -189,7 +215,7 @@ class SplineBijector(tf.keras.layers.Layer):
 
     Returns
     -------
-    tfp.bijectors.RationalQuadraticSpline instance
+    PeriodicRationalQuadraticSpline instance
     """
         # Don't use nunits because create nets beforehand
         del nunits
@@ -206,8 +232,8 @@ class SplineBijector(tf.keras.layers.Layer):
             sin_in = tf.math.sin(input_tensor)
             cos_in = tf.math.cos(input_tensor)
             # Insert into input where have periodic degrees of freedom
-            sel_sin = tf.where(self.periodic_dofs, sin_in, input_tensor)
-            sel_cos = tf.where(self.periodic_dofs, cos_in, tf.zeros_like(cos_in))
+            sel_sin = tf.where(self.input_periodic_dofs, sin_in, input_tensor)
+            sel_cos = tf.where(self.input_periodic_dofs, cos_in, tf.zeros_like(cos_in))
             sel_combine = tf.stack([sel_sin, sel_cos], axis=-1)
             input_tensor = tf.boolean_mask(sel_combine, self._periodic_mask, axis=1)
 
@@ -235,10 +261,13 @@ class SplineBijector(tf.keras.layers.Layer):
             bh = tf.squeeze(bh, axis=0)
             ks = tf.squeeze(ks, axis=0)
 
-        return tfp.bijectors.RationalQuadraticSpline(bin_widths=bw,
-                                                     bin_heights=bh,
-                                                     knot_slopes=ks,
-                                                     range_min=self.bin_min)
+        return PeriodicRationalQuadraticSpline(
+            bin_widths=bw,
+            bin_heights=bh,
+            knot_slopes=ks,
+            periodic_dofs=self.output_periodic_dofs,
+            range_min=self.bin_min,
+        )
 
     def get_config(self):
         config = super(SplineBijector, self).get_config()
@@ -248,6 +277,8 @@ class SplineBijector(tf.keras.layers.Layer):
             "num_bins": self.num_bins,
             "hidden_dim": self.hidden_dim,
             "kernel_initializer": self.kernel_initializer,
+            "input_periodic_dofs": self.input_periodic_dofs,
+            "output_periodic_dofs": self.output_periodic_dofs,
         })
         return config
 
@@ -328,7 +359,7 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
                                  'data_dim: `{!r}`, periodic_dofs shape: `{!r}`'.format(
                                      self.data_dim, self.periodic_dofs.shape[0]))
         else:
-            self.periodic_dofs = np.array([False] * self.data_dim)
+            self.periodic_dofs = np.array([False] * input_shape[-1])
 
         # Want to create a spline bijector based RealNVP bijector for each block
         # (num_blocks should be at least 2 to be useful, so should add warning at some point)
@@ -352,11 +383,13 @@ class RQSSplineRealNVP(tf.keras.layers.Layer):
                 if i % 2 == 0:
                     this_mask = self.data_dim // 2
                     num_transform = self.data_dim - self.data_dim // 2
-                    this_rqs_params['periodic_dofs'] = self.periodic_dofs[:this_mask]
+                    this_rqs_params['input_periodic_dofs'] = self.periodic_dofs[:this_mask]
+                    this_rqs_params['output_periodic_dofs'] = self.periodic_dofs[this_mask:]
                 else:
                     this_mask = -(self.data_dim - self.data_dim // 2)
                     num_transform = self.data_dim // 2
-                    this_rqs_params['periodic_dofs'] = self.periodic_dofs[this_mask:]
+                    this_rqs_params['input_periodic_dofs'] = self.periodic_dofs[this_mask:]
+                    this_rqs_params['output_periodic_dofs'] = self.periodic_dofs[:this_mask]
 
             if i != 0 and self.batch_norm:
                 block_list.append(tfp.bijectors.BatchNormalization(training=False))
@@ -513,6 +546,18 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
 
     def build(self, input_shape):
         self.data_dim = input_shape[-1]
+
+        if self.periodic_dofs is not None:
+            self.periodic_dofs = np.array(self.periodic_dofs)
+            if self.periodic_dofs.shape[0] != input_shape[-1]:
+                raise ValueError('Specification of periodic degrees of freedom must match input last dim. '
+                                 'input dim: `{!r}`, periodic_dofs shape: `{!r}`'.format(
+                                     input_shape[-1], self.periodic_dofs.shape[0]))
+            self._has_periodic = np.any(self.periodic_dofs)
+        else:
+            self._has_periodic = False
+            self.periodic_dofs = np.array([False] * input_shape[-1])
+
         # No initial neural net layer since can add hidden layers if desired
         # Create neural nets for widths, heights, and slopes
         self.bin_widths = PeriodicAutoregressiveNetwork(
@@ -540,7 +585,7 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
                                                          activation=tf.nn.tanh,
                                                          name='h',
                                                          kernel_initializer=self.kernel_initializer)
-        self.knot_slopes = PeriodicAutoregressiveNetwork(self.num_bins - 1,
+        self.knot_slopes = PeriodicAutoregressiveNetwork(self.num_bins,
                                                          event_shape=self.data_dim,
                                                          conditional=self.conditional,
                                                          conditional_event_shape=self.conditional_event_shape,
@@ -566,7 +611,7 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
 
     Returns
     -------
-    tfp.bijectors.RationalQuadraticSpline instance
+    PeriodicRationalQuadraticSpline instance
     """
         # Use nets to get spline parameters
         bw = self.bin_widths(input_tensor, conditional_input=conditional_input)
@@ -576,10 +621,13 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
         bh = self._bin_positions(bh)
         ks = self.knot_slopes(input_tensor, conditional_input=conditional_input)
         ks = self._slopes(ks)
-        return tfp.bijectors.RationalQuadraticSpline(bin_widths=bw,
-                                                     bin_heights=bh,
-                                                     knot_slopes=ks,
-                                                     range_min=self.bin_min)
+        return PeriodicRationalQuadraticSpline(
+            bin_widths=bw,
+            bin_heights=bh,
+            knot_slopes=ks,
+            periodic_dofs=self.periodic_dofs,
+            range_min=self.bin_min,
+        )
 
     def get_config(self):
         config = super(SplineBijector, self).get_config()
@@ -591,6 +639,7 @@ class MaskedSplineBijector(tf.keras.layers.Layer):
             "conditional": self.conditional,
             "conditional_event_shape": self.conditional_event_shape,
             "input_order": self.input_order,
+            "periodic_dofs": self.periodic_dofs,
         })
         return config
 

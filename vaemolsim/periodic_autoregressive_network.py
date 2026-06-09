@@ -10,6 +10,15 @@ from tensorflow_probability.python.bijectors.masked_autoregressive import (
     ps,
     tensorshape_util,
 )
+from tensorflow_probability.python.bijectors.rational_quadratic_spline import (
+    tensor_util,
+    dtype_util,
+    assert_util,
+    functools,
+    _ensure_at_least_1d,
+    _knot_positions,
+    _SplineShared,
+)
 
 
 class PeriodicAutoregressiveNetwork(tfp.bijectors.AutoregressiveNetwork):
@@ -24,20 +33,7 @@ class PeriodicAutoregressiveNetwork(tfp.bijectors.AutoregressiveNetwork):
 
     def __init__(self, params, periodic_dofs=None, **kwargs):
         super().__init__(params, **kwargs)
-
-        if periodic_dofs is not None:
-            periodic_dofs = np.array(periodic_dofs)
-            if periodic_dofs.shape[0] != self._event_shape[0]:
-                raise ValueError('Specification of periodic degrees of freedom must match event shape. '
-                                 'event_shape: `{!r}`, periodic_dofs shape: `{!r}`'.format(
-                                     self._event_shape[0], periodic_dofs.shape))
-            self._has_periodic = np.any(periodic_dofs)
-            self._periodic_dofs = periodic_dofs
-        else:
-            self._has_periodic = False
-            self._periodic_dofs = np.array([False] * self._event_shape[0])
-        self._periodic_event_size = self._event_size + int(np.sum(self._periodic_dofs))
-        self._periodic_mask = np.column_stack([np.ones_like(self._periodic_dofs), self._periodic_dofs])
+        self._periodic_dofs = periodic_dofs
 
     def build(self, input_shape):
         """See tfkl.Layer.build."""
@@ -52,6 +48,19 @@ class PeriodicAutoregressiveNetwork(tfp.bijectors.AutoregressiveNetwork):
             raise ValueError('Invalid final dimension of `input_shape`. '
                              'Expected `{!r}`, but got `{!r}`'.format(self._event_shape[-1], input_shape[-1]))
 
+        if self._periodic_dofs is not None:
+            self._periodic_dofs = np.array(self._periodic_dofs)
+            if self._periodic_dofs.shape[0] != self._event_shape[-1]:
+                raise ValueError('Specification of periodic degrees of freedom must match event shape. '
+                                 'event_shape: `{!r}`, periodic_dofs shape: `{!r}`'.format(
+                                     self._event_shape[-1], self._periodic_dofs.shape))
+            self._has_periodic = np.any(self._periodic_dofs)
+        else:
+            self._has_periodic = False
+            self._periodic_dofs = np.array([False] * self._event_shape[-1])
+
+        self._periodic_event_size = self._event_size + int(np.sum(self._periodic_dofs))
+        self._periodic_mask = np.column_stack([np.ones_like(self._periodic_dofs), self._periodic_dofs])
         # Construct the masks.
         self._input_order = _create_input_order(
             self._event_size,
@@ -146,7 +155,7 @@ class PeriodicAutoregressiveNetwork(tfp.bijectors.AutoregressiveNetwork):
                 sel_sin = tf.where(self._periodic_dofs, sin_x, x)
                 sel_cos = tf.where(self._periodic_dofs, cos_x, tf.zeros_like(cos_x))
                 sel_combine = tf.stack([sel_sin, sel_cos], axis=-1)
-                x = tf.boolean_mask(sel_combine, self._periodic_mask, axis=1)
+                x = tf.boolean_mask(sel_combine, self._periodic_mask, axis=(tensorshape_util.rank(x.shape) - 1))
             if self._conditional:
                 if conditional_input is None:
                     raise ValueError('`conditional_input` must be passed as a named '
@@ -285,3 +294,224 @@ def _create_periodic_masks(degrees, periodic_dofs=None):
         # Create hidden->output mask.
         degrees[-1][:, np.newaxis] < orig_input
     ]
+
+
+class PeriodicRationalQuadraticSpline(tfp.bijectors.RationalQuadraticSpline):
+    """
+    Modifies tfp RationalQuadraticSpline so that if have periodic degrees of freedom, slope
+    at boundaries is learned (instead of fixed at 1).
+    """
+
+    def __init__(self,
+                 bin_widths,
+                 bin_heights,
+                 knot_slopes,
+                 periodic_dofs,
+                 range_min=-1,
+                 validate_args=False,
+                 name=None):
+        """Construct a new PeriodicRationalQuadraticSpline bijector.
+
+        For each argument, the innermost axis indexes bins/knots and batch axes
+        index axes of `x`/`y` spaces. A `RationalQuadraticSpline` with a separate
+        transform for each of three dimensions might have `bin_widths` shaped
+        `[3, 32]`. To use the same spline for each of `x`'s three dimensions we may
+        broadcast against `x` and use a `bin_widths` parameter shaped `[32]`.
+        Parameters will be broadcast against each other and against the input
+        `x`/`y`s, so if we want fixed slopes, we can use kwarg `knot_slopes=1`.
+
+        A typical recipe for acquiring compatible bin widths and heights would be:
+
+        ```python
+        nbins = unconstrained_vector.shape[-1]
+        range_min, range_max, min_bin_size = -1, 1, 1e-2
+        scale = range_max - range_min - nbins * min_bin_size
+        bin_widths = tf.math.softmax(unconstrained_vector) * scale + min_bin_size
+        ```
+
+        Args:
+          bin_widths: The widths of the spans between subsequent knot `x` positions,
+            a floating point `Tensor`. Must be positive, and at least 1-D. Innermost
+            axis must sum to the same value as `bin_heights`. The knot `x` positions
+            will be a first at `range_min`, followed by knots at `range_min +
+            cumsum(bin_widths, axis=-1)`.
+          bin_heights: The heights of the spans between subsequent knot `y`
+            positions, a floating point `Tensor`. Must be positive, and at least
+            1-D. Innermost axis must sum to the same value as `bin_widths`. The knot
+            `y` positions will be a first at `range_min`, followed by knots at
+            `range_min + cumsum(bin_heights, axis=-1)`.
+          knot_slopes: The slope of the spline at each knot, a floating point
+            `Tensor`. Must be positive. Behavior depends on periodic_dofs. Where
+            False, `1`s are used for the first and last knots corresponding to
+            `range_min` and `range_min + sum(bin_widths, axis=-1)`. Where have
+            periodic DOFs, instead takes slope at `range_min` knot and uses that
+            for `range_max` knot.
+          periodic_dofs: A boolean list or array indicating where have periodic DOFs.
+          range_min: The `x`/`y` position of the first knot, which has implicit
+            slope `1`. `range_max` is implicit, and can be computed as `range_min +
+            sum(bin_widths, axis=-1)`. Scalar floating point `Tensor`.
+          validate_args: Toggles argument validation (can hurt performance).
+          name: Optional name scope for associated ops. (Defaults to
+            `'RationalQuadraticSpline'`).
+        """
+        parameters = dict(locals())
+        with tf.name_scope(name or 'RationalQuadraticSpline') as name:
+            dtype = dtype_util.common_dtype([bin_widths, bin_heights, knot_slopes, range_min], dtype_hint=tf.float32)
+            self._bin_widths = tensor_util.convert_nonref_to_tensor(bin_widths, dtype=dtype, name='bin_widths')
+            self._bin_heights = tensor_util.convert_nonref_to_tensor(bin_heights, dtype=dtype, name='bin_heights')
+            self._knot_slopes = tensor_util.convert_nonref_to_tensor(knot_slopes, dtype=dtype, name='knot_slopes')
+            self._range_min = tensor_util.convert_nonref_to_tensor(range_min, dtype=dtype, name='range_min')
+            super(tfp.bijectors.RationalQuadraticSpline, self).__init__(dtype=dtype,
+                                                                        forward_min_event_ndims=0,
+                                                                        validate_args=validate_args,
+                                                                        parameters=parameters,
+                                                                        name=name)
+            self._periodic_dofs = tensor_util.convert_nonref_to_tensor(periodic_dofs, dtype=bool, name='periodic_dofs')
+
+    def _compute_shared(self, x=None, y=None):
+        """Captures shared computations across forward/inverse/logdet.
+
+        Only one of `x` or `y` should be specified.
+
+        Args:
+          x: The `x` values we will search for.
+          y: The `y` values we will search for.
+
+        Returns:
+          data: A namedtuple with named fields containing shared computations.
+        """
+        assert (x is None) != (y is None)
+        is_x = x is not None
+
+        range_min = tf.convert_to_tensor(self.range_min, name='range_min')
+        kx = _knot_positions(self.bin_widths, range_min)
+        ky = _knot_positions(self.bin_heights, range_min)
+        kd = _ensure_at_least_1d(self.knot_slopes)
+        # Take first set of slopes and make last set same
+        kd = tf.concat([kd, kd[..., :1]], axis=-1)
+        shape_kd = tf.shape(kd)
+        # Create a mask where True, takes kd, and false inserts 1's
+        # That way only non-periodic slopes become ones for min and max knots
+        kd_base_mask = tf.ones((shape_kd[-2], shape_kd[-1] - 2), dtype=bool)
+        kd_mask = tf.concat(
+            [
+                tf.expand_dims(self._periodic_dofs, 1),
+                kd_base_mask,
+                tf.expand_dims(self._periodic_dofs, 1),
+            ],
+            axis=1,
+        )
+        kd = tf.where(kd_mask, kd, tf.ones_like(kd))
+
+        kx_or_ky = kx if is_x else ky
+        kx_or_ky_min = kx_or_ky[..., 0]
+        kx_or_ky_max = kx_or_ky[..., -1]
+        x_or_y = x if is_x else y
+        out_of_bounds = (x_or_y <= kx_or_ky_min) | (x_or_y >= kx_or_ky_max)
+        x_or_y = tf.where(out_of_bounds, kx_or_ky_min, x_or_y)
+
+        shape = functools.reduce(
+            tf.broadcast_dynamic_shape,
+            (
+                tf.shape(x_or_y[..., tf.newaxis]),  # Add a n_knots dim.
+                tf.shape(kx),
+                tf.shape(ky),
+                tf.shape(kd)))
+
+        bc_x_or_y = tf.broadcast_to(x_or_y, shape[:-1])
+        bc_kx = tf.broadcast_to(kx, shape)
+        bc_ky = tf.broadcast_to(ky, shape)
+        bc_kd = tf.broadcast_to(kd, shape)
+        bc_kx_or_ky = bc_kx if is_x else bc_ky
+        indices = tf.maximum(
+            tf.zeros([], dtype=tf.int64),
+            tf.searchsorted(bc_kx_or_ky[..., :-1], bc_x_or_y[..., tf.newaxis], side='right', out_type=tf.int64) - 1)
+
+        def gather_squeeze(params, indices):
+            rank = tensorshape_util.rank(indices.shape)
+            if rank is None:
+                raise ValueError('`indices` must have statically known rank.')
+            return tf.gather(params, indices, axis=-1, batch_dims=rank - 1)[..., 0]
+
+        x_k = gather_squeeze(bc_kx, indices)
+        x_kp1 = gather_squeeze(bc_kx, indices + 1)
+        y_k = gather_squeeze(bc_ky, indices)
+        y_kp1 = gather_squeeze(bc_ky, indices + 1)
+        d_k = gather_squeeze(bc_kd, indices)
+        d_kp1 = gather_squeeze(bc_kd, indices + 1)
+        h_k = y_kp1 - y_k
+        w_k = x_kp1 - x_k
+        s_k = h_k / w_k
+
+        return _SplineShared(out_of_bounds=out_of_bounds,
+                             x_k=x_k,
+                             y_k=y_k,
+                             d_k=d_k,
+                             d_kp1=d_kp1,
+                             h_k=h_k,
+                             w_k=w_k,
+                             s_k=s_k)
+
+    def _parameter_control_dependencies(self, is_init):
+        """Validate parameters."""
+        bw, bh, kd = None, None, None
+        try:
+            shape = tf.broadcast_static_shape(self.bin_widths.shape, self.bin_heights.shape)
+        except ValueError as e:
+            raise ValueError('`bin_widths`, `bin_heights` must broadcast: {}'.format(str(e)))
+        bin_sizes_shape = shape
+        try:
+            shape = tf.broadcast_static_shape(shape[:-1], self.knot_slopes.shape[:-1])
+        except ValueError as e:
+            raise ValueError('`bin_widths`, `bin_heights`, and `knot_slopes` must broadcast on '
+                             'batch axes: {}'.format(str(e)))
+
+        assertions = []
+        if (tensorshape_util.is_fully_defined(bin_sizes_shape[-1:])
+                and tensorshape_util.is_fully_defined(self.knot_slopes.shape[-1:])):
+            if tensorshape_util.rank(self.knot_slopes.shape) > 0:
+                num_interior_knots = tensorshape_util.dims(bin_sizes_shape)[-1]
+                if tensorshape_util.dims(self.knot_slopes.shape)[-1] not in (1, num_interior_knots):
+                    raise ValueError('Innermost axis of non-scalar `knot_slopes` must broadcast with '
+                                     '{}; got {}.'.format(num_interior_knots, self.knot_slopes.shape))
+        elif self.validate_args:
+            if is_init != any(tensor_util.is_ref(t) for t in (self.bin_widths, self.bin_heights, self.knot_slopes)):
+                bw = tf.convert_to_tensor(self.bin_widths) if bw is None else bw
+                bh = tf.convert_to_tensor(self.bin_heights) if bh is None else bh
+                kd = _ensure_at_least_1d(self.knot_slopes) if kd is None else kd
+                shape = tf.broadcast_dynamic_shape(tf.shape((bw + bh)), tf.shape(kd))
+                assertions.append(
+                    assert_util.assert_greater(tf.shape(shape)[0],
+                                               tf.zeros([], dtype=shape.dtype),
+                                               message='`(bin_widths + bin_heights)` must broadcast '
+                                               'with `knot_slopes` to at least 1-D.'))
+
+        if not self.validate_args:
+            assert not assertions
+            return assertions
+
+        if (is_init != tensor_util.is_ref(self.bin_widths) or is_init != tensor_util.is_ref(self.bin_heights)):
+            bw = tf.convert_to_tensor(self.bin_widths) if bw is None else bw
+            bh = tf.convert_to_tensor(self.bin_heights) if bh is None else bh
+            assertions += [
+                assert_util.assert_near(tf.reduce_sum(bw, axis=-1),
+                                        tf.reduce_sum(bh, axis=-1),
+                                        message='`sum(bin_widths, axis=-1)` must equal '
+                                        '`sum(bin_heights, axis=-1)`.'),
+            ]
+        if is_init != tensor_util.is_ref(self.bin_widths):
+            bw = tf.convert_to_tensor(self.bin_widths) if bw is None else bw
+            assertions += [
+                assert_util.assert_positive(bw, message='`bin_widths` must be positive.'),
+            ]
+        if is_init != tensor_util.is_ref(self.bin_heights):
+            bh = tf.convert_to_tensor(self.bin_heights) if bh is None else bh
+            assertions += [
+                assert_util.assert_positive(bh, message='`bin_heights` must be positive.'),
+            ]
+        if is_init != tensor_util.is_ref(self.knot_slopes):
+            kd = _ensure_at_least_1d(self.knot_slopes) if kd is None else kd
+            assertions += [
+                assert_util.assert_positive(kd, message='`knot_slopes` must be positive.'),
+            ]
+        return assertions

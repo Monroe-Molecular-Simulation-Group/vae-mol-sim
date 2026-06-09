@@ -45,7 +45,7 @@ class TestSplineBijector:
         assert sb.data_dim == 1
         assert sb.bin_widths.weights[0].shape == (sb.hidden_dim, sb.data_dim * sb.num_bins)
         assert sb.bin_heights.weights[0].shape == (sb.hidden_dim, sb.data_dim * sb.num_bins)
-        assert sb.knot_slopes.weights[0].shape == (sb.hidden_dim, sb.data_dim * (sb.num_bins - 1))
+        assert sb.knot_slopes.weights[0].shape == (sb.hidden_dim, sb.data_dim * sb.num_bins)
 
     def test_default_creation_multid(self):
         sb = self.sb_class(5)
@@ -53,7 +53,7 @@ class TestSplineBijector:
         assert sb.data_dim == 5
         assert sb.bin_widths.weights[0].shape == (sb.hidden_dim, sb.data_dim * sb.num_bins)
         assert sb.bin_heights.weights[0].shape == (sb.hidden_dim, sb.data_dim * sb.num_bins)
-        assert sb.knot_slopes.weights[0].shape == (sb.hidden_dim, sb.data_dim * (sb.num_bins - 1))
+        assert sb.knot_slopes.weights[0].shape == (sb.hidden_dim, sb.data_dim * sb.num_bins)
 
     def test_custom_creation(self):
         kwargs = {
@@ -83,9 +83,13 @@ class TestSplineBijector:
         assert not np.all(t_sample == normal_sample)
 
     def test_flow_vonmises_1d(self, vonmises_sample):
-        sb = self.sb_class(1, bin_range=[-np.pi, np.pi], periodic_dofs=[
-            True,
-        ])
+        sb = self.sb_class(
+            1,
+            bin_range=[-np.pi, np.pi],
+            periodic_dofs=[
+                True,
+            ],
+        )
         bi = sb(self.input_data([10, 1]))
         t_sample = bi.forward(vonmises_sample[:, :1])
         assert t_sample.shape == vonmises_sample[:, :1].shape
