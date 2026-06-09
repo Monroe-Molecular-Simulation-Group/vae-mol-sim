@@ -102,6 +102,26 @@ class TestAutogregressiveBlockwise(TestIndependentBlockwise):
         for d, c in zip(dist.distribution_fn(dist.sample0).distributions, c_list):
             assert isinstance(d, c)
 
+    def test_cond_input_with_periodic_dofs(self):
+        cond_input = tf.random.normal([10, 1])
+        c_list = [tfp.distributions.VonMises, tfp.distributions.Normal, tfp.distributions.VonMises]
+        ib = self.dist_class(
+            3,
+            c_list,
+            conditional=True,
+            conditional_event_shape=cond_input.shape[-1],
+            auto_net_params={'periodic_dofs': [True, False, True]},
+        )
+        inputs = tf.random.normal(np.hstack([10, ib.params_size()]))
+        dist = ib(inputs, conditional_input=cond_input)
+        with pytest.raises(ValueError, match='conditional_input'):
+            _ = ib(inputs)
+        sample = dist.sample(3)
+        _ = dist.log_prob(sample)
+        assert isinstance(dist, tfp.distributions.Autoregressive)
+        for d, c in zip(dist.distribution_fn(dist.sample0).distributions, c_list):
+            assert isinstance(d, c)
+
 
 class TestFlowedDistribution:
 

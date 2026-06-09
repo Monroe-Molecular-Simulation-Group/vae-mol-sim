@@ -93,35 +93,35 @@ class TestPeriodicAutoregressiveNetwork:
         anet = self.autonet_class(2, event_shape=1, periodic_dofs=[
             True,
         ])
+        out = anet(self.input_data([10, 1]))
+        assert out.shape == (10, 1, 2)
+        assert anet._masks[0].shape == (2, 2)
         assert anet._has_periodic
         assert np.all(anet._periodic_dofs == np.array([
             True,
         ]))
         assert anet._periodic_event_size == 2
-        out = anet(self.input_data([10, 1]))
-        assert out.shape == (10, 1, 2)
-        assert anet._masks[0].shape == (2, 2)
 
     def test_periodic_default(self):
         anet = self.autonet_class(2, event_shape=3, periodic_dofs=[False, False, True])
-        assert anet._has_periodic
-        assert np.all(anet._periodic_dofs == np.array([False, False, True]))
-        assert anet._periodic_event_size == 4
         out = anet(self.input_data([10, 3]))
         assert out.shape == (10, 3, 2)
         assert anet._masks[0].shape == (4, 6)
+        assert anet._has_periodic
+        assert np.all(anet._periodic_dofs == np.array([False, False, True]))
+        assert anet._periodic_event_size == 4
 
     def test_periodic_hidden_dims(self):
         anet = self.autonet_class(2, event_shape=3, hidden_units=[
             9,
         ], periodic_dofs=[False, False, True])
-        assert anet._has_periodic
-        assert np.all(anet._periodic_dofs == np.array([False, False, True]))
-        assert anet._periodic_event_size == 4
         out = anet(self.input_data([10, 3]))
         assert out.shape == (10, 3, 2)
         assert anet._masks[0].shape == (4, 9)
         assert anet._masks[-1].shape == (9, 6)
+        assert anet._has_periodic
+        assert np.all(anet._periodic_dofs == np.array([False, False, True]))
+        assert anet._periodic_event_size == 4
 
     def test_periodic_hidden_conditional(self):
         anet = self.autonet_class(2,
@@ -132,11 +132,11 @@ class TestPeriodicAutoregressiveNetwork:
                                   conditional=True,
                                   conditional_event_shape=2,
                                   periodic_dofs=[False, False, True])
-        assert anet._has_periodic
-        assert np.all(anet._periodic_dofs == np.array([False, False, True]))
-        assert anet._periodic_event_size == 4
         out = anet(self.input_data([10, 3]), conditional_input=self.input_data([10, 2]))
         assert out.shape == (10, 3, 2)
         assert anet._masks[0].shape == (4, 9)
         assert anet._masks[-1].shape == (9, 6)
         assert anet._conditional
+        assert anet._has_periodic
+        assert np.all(anet._periodic_dofs == np.array([False, False, True]))
+        assert anet._periodic_event_size == 4

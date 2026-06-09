@@ -334,7 +334,7 @@ class AutoregressiveBlockwise(IndependentBlockwise):
         # Using maximum number of parameters any distribution will have, which will generally create too many
         # However, will just slice to take what we need
         self.auto_net = PeriodicAutoregressiveNetwork(max(self.param_nums),
-                                                      self.num_dofs,
+                                                      event_shape=self.num_dofs,
                                                       conditional=self.conditional,
                                                       conditional_event_shape=self.conditional_event_shape,
                                                       **self.auto_net_params)
